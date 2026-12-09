@@ -5,7 +5,7 @@
 //! with a weak ETag (the body may be compressed on the way out), so
 //! clients revalidating an unchanged document get an empty 304.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,6 +21,7 @@ use serde::Serialize;
 use tower_http::compression::CompressionLayer;
 
 use crate::advice;
+use crate::calendar;
 use crate::db;
 use crate::live::{Feed, Published};
 use crate::stats;
@@ -69,6 +70,9 @@ impl Doc {
 
 /// Each route's schedule document, by route id.
 type Schedules = HashMap<String, Arc<Doc>>;
+/// Each route's schedule for each trip day after the next, by date and
+/// route id.
+type DaysAhead = BTreeMap<String, HashMap<String, RouteSchedule>>;
 /// Each terminal's advice document, by WSF id.
 type AdviceDocs = HashMap<u32, Arc<Doc>>;
 
@@ -81,6 +85,11 @@ pub struct AppState {
     /// as served, and as data (for advice).
     schedules: RwLock<Option<Arc<Schedules>>>,
     schedule_data: RwLock<Option<Arc<HashMap<String, RouteSchedule>>>>,
+    /// The days after the next, as served (by date, then route id), and
+    /// as data; and the last day WSF has published.
+    schedules_ahead: RwLock<Option<Arc<BTreeMap<String, Schedules>>>>,
+    ahead_data: RwLock<Option<Arc<DaysAhead>>>,
+    published_thru: RwLock<Option<String>>,
     /// Each terminal's arrival advice as last published, by WSF id, and
     /// when it's next due (epoch ms).
     advice: RwLock<Option<(Arc<AdviceDocs>, i64)>>,
@@ -108,13 +117,46 @@ impl AppState {
         *self.vessels.write().unwrap() = Some(doc);
     }
 
-    pub fn set_schedules(&self, schedules: HashMap<String, RouteSchedule>) {
-        let docs = schedules
-            .iter()
-            .map(|(route, s)| (route.clone(), Doc::json(s)))
-            .collect();
+    pub fn set_schedules(&self, mut schedules: HashMap<String, RouteSchedule>) {
+        let docs = self.schedule_docs(&mut schedules);
         *self.schedules.write().unwrap() = Some(Arc::new(docs));
         *self.schedule_data.write().unwrap() = Some(Arc::new(schedules));
+    }
+
+    pub fn set_schedules_ahead(&self, mut ahead: DaysAhead) {
+        let docs = (ahead.iter_mut())
+            .map(|(date, routes)| (date.clone(), self.schedule_docs(routes)))
+            .collect();
+        *self.schedules_ahead.write().unwrap() = Some(Arc::new(docs));
+        *self.ahead_data.write().unwrap() = Some(Arc::new(ahead));
+    }
+
+    /// The last day WSF has published schedules for: noted in every
+    /// schedule served from now on, those held included.
+    pub fn set_published_thru(&self, thru: String) {
+        *self.published_thru.write().unwrap() = Some(thru);
+        if let Some(held) = self.route_schedules() {
+            self.set_schedules((*held).clone());
+        }
+        if let Some(held) = self.schedules_ahead() {
+            self.set_schedules_ahead((*held).clone());
+        }
+    }
+
+    /// `schedules` as served, each noting the last day published.
+    fn schedule_docs(&self, schedules: &mut HashMap<String, RouteSchedule>) -> Schedules {
+        let thru = self.published_thru.read().unwrap().clone();
+        (schedules.iter_mut())
+            .map(|(route, s)| {
+                s.published_thru.clone_from(&thru);
+                (route.clone(), Doc::json(s))
+            })
+            .collect()
+    }
+
+    /// The schedules for the days after the next, by date, once loaded.
+    pub fn schedules_ahead(&self) -> Option<Arc<DaysAhead>> {
+        self.ahead_data.read().unwrap().clone()
     }
 
     pub fn set_advice(&self, docs: HashMap<u32, Arc<Doc>>, next_ms: i64) {
@@ -446,14 +488,59 @@ async fn schedule(
     let Some(all) = state.schedules.read().unwrap().clone() else {
         return serve(None, 1, &headers);
     };
-    match all.get(route) {
-        Some(doc) => serve(Some(doc.clone()), SCHEDULE_MAX_AGE_S, &headers),
-        None => error(
+    let Some(doc) = all.get(route) else {
+        return error(
             StatusCode::NOT_FOUND,
             "not_found",
             &format!("No route {route:?}"),
-        ),
+        );
+    };
+    let Some(date) = params.get("date") else {
+        return serve(Some(doc.clone()), SCHEDULE_MAX_AGE_S, &headers);
+    };
+    if !calendar::is_date(date) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Give the date as ?date=2026-12-24",
+        );
     }
+    match day_schedule(&state, route, date) {
+        Ok(doc) => serve(doc, SCHEDULE_MAX_AGE_S, &headers),
+        Err(why) => error(StatusCode::NOT_FOUND, "not_published", &why),
+    }
+}
+
+/// A route's schedule for the trip day `date`: from the two days held
+/// whole, or the days ahead; None while those are still loading. Why not,
+/// for a day before today's or after the last WSF has published.
+fn day_schedule(state: &AppState, route: &str, date: &str) -> Result<Option<Arc<Doc>>, String> {
+    let today = calendar::trip_date(now_ms());
+    if date < today.as_str() {
+        return Err(format!(
+            "Schedules are served from today's ({today}) on; {date} has gone"
+        ));
+    }
+    let thru = state.published_thru.read().unwrap().clone();
+    if let Some(thru) = thru.as_ref().filter(|thru| date > thru.as_str()) {
+        return Err(format!(
+            "WSF hasn't published schedules for {date} yet; they run through {thru}"
+        ));
+    }
+    let held = state.route_schedules();
+    let near = held.as_ref().and_then(|h| h.get(route)).and_then(|s| {
+        let day = s.days.iter().find(|d| d.trip_date == date)?;
+        Some(Doc::json(&RouteSchedule {
+            route: route.to_string(),
+            days: vec![day.clone()],
+            published_thru: thru.clone(),
+        }))
+    });
+    if near.is_some() {
+        return Ok(near);
+    }
+    let ahead = state.schedules_ahead.read().unwrap().clone();
+    Ok(ahead.and_then(|a| a.get(date)?.get(route).cloned()))
 }
 
 /// `/sailings?route=…&terminal=…[&before_ms=…&limit=…]`: how sailings went.
@@ -646,6 +733,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use ferry_model::api::ScheduleDay;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -819,21 +907,60 @@ mod tests {
         let path = "/api/v1/schedule?route=seattle-bremerton";
         let (status, _, _) = get(&state, path, None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        let schedule = RouteSchedule {
-            route: "seattle-bremerton".into(),
-            days: vec![],
+        let now = now_ms();
+        let date = |days| calendar::trip_date_after(now, days);
+        let day = |days| ScheduleDay {
+            trip_date: date(days),
+            season: "Winter 2027".into(),
+            pdf_url: None,
+            terminals: vec![],
         };
-        state.set_schedules(HashMap::from([("seattle-bremerton".to_string(), schedule)]));
+        let route = |days: Vec<ScheduleDay>| {
+            let schedule = RouteSchedule {
+                route: "seattle-bremerton".into(),
+                days,
+                published_thru: None,
+            };
+            HashMap::from([("seattle-bremerton".to_string(), schedule)])
+        };
+        state.set_schedules(route(vec![day(0), day(1)]));
         let (status, headers, body) = get(&state, path, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=600");
         assert!(body.contains("seattle-bremerton"));
+        // A day ahead: still loading, then served alone, noting the last
+        // day published.
+        let ahead = format!("{path}&date={}", date(5));
+        assert_eq!(
+            get(&state, &ahead, None).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        state.set_schedules_ahead(BTreeMap::from([(date(5), route(vec![day(5)]))]));
+        state.set_published_thru(date(30));
+        let (status, _, body) = get(&state, &ahead, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: RouteSchedule = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc.days, vec![day(5)]);
+        assert_eq!(doc.published_thru, Some(date(30)));
+        // Today's, from the two days held whole; and they note it too.
+        let (_, _, body) = get(&state, &format!("{path}&date={}", date(0)), None).await;
+        let doc: RouteSchedule = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc.days, vec![day(0)]);
+        let (_, _, body) = get(&state, path, None).await;
+        assert!(body.contains(&date(30)), "{body}");
+        let gone = format!("{path}&date={}", date(-1));
+        let unpublished = format!("{path}&date={}", date(31));
         for (path, status) in [
             ("/api/v1/schedule?route=nowhere", StatusCode::NOT_FOUND),
             ("/api/v1/schedule", StatusCode::BAD_REQUEST),
+            (&format!("{path}&date=2027-02-30"), StatusCode::BAD_REQUEST),
+            (&gone, StatusCode::NOT_FOUND),
+            (&unpublished, StatusCode::NOT_FOUND),
         ] {
             assert_eq!(get(&state, path, None).await.0, status, "{path}");
         }
+        let (_, _, body) = get(&state, &unpublished, None).await;
+        assert!(body.contains("not_published"), "{body}");
     }
 
     #[tokio::test]

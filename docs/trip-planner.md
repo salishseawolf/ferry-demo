@@ -43,13 +43,24 @@ Done 2026-12-09: a `Fetched` trait (`src/finder.rs`) implemented by
 
 ### 1. Published schedules by date
 
-- The poller records 14 days ahead today (`LOOK_AHEAD_DAYS`). Extend it to
-  the end of WSF's published range (`validdaterange`).
-- Refresh: today and tomorrow as now; days 2 to 14 on a moved flush date at
-  most hourly; later days at most daily.
-- `/schedule?route=&date=` serves any published date and says when a date is
-  outside the published range.
-- The app's route schedule view gets a date picker.
+Done 2026-12-09:
+
+- The poller fetches every day after the next up to the last WSF has
+  published (`validdaterange`, capped at 200 days), once a trip day and
+  whenever that last day moves; today and tomorrow reload as before. Simpler
+  than the hourly refresh first planned for days 2 to 14: a change to a day
+  ahead shows within a day, and hourly once it's tomorrow.
+- The days ahead are kept in memory as assembled schedules; after a restart
+  they answer "still loading" until the first look-ahead finishes.
+- `/schedule?route=&date=` serves one trip day from today's to the last
+  published, and every schedule notes that last day (`published_thru`).
+  Days gone or not yet published get a 404 saying why.
+- A route's details end with "Schedule for another day", a date field
+  bounded to the published days; a day picked opens a page over the details
+  with each terminal's sailings and footnotes, the boats marked as WSF's
+  plan so far. Terminals' details don't offer it yet.
+- The offline fake WSF answers `validdaterange` (21 days ahead by default,
+  `FAKE_WSF_PUBLISHED_DAYS`), and `dev:smoke` checks the day page.
 
 ### 2. Drive links
 

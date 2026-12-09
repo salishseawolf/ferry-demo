@@ -3,9 +3,10 @@
 //! Fetched for each new trip day, and again when WSF says its schedules
 //! changed: at every look for the trip day, where boats get swapped within
 //! minutes and the changes are what `published` is for, and at most hourly
-//! for the next. Days further ahead are fetched once a trip day
-//! only to be recorded, so that a day's history (see `published`) starts
-//! near when WSF first published it.
+//! for the next. Days further ahead, to the last WSF has published, are
+//! fetched once a trip day and whenever that last day moves: served as
+//! `/schedule?route=…&date=…` for planning, and recorded, so that a day's
+//! history (see `published`) starts near when WSF first published it.
 //!
 //! A route with nothing published for a day, whether for good or for now,
 //! gets that day with no departures. A day that couldn't be fetched isn't
@@ -23,7 +24,7 @@ use anyhow::{Result, bail};
 use ferry_model::api::{Departure, Loading, RouteSchedule, ScheduleDay, Stop, TerminalDepartures};
 use sqlx::PgPool;
 
-use crate::calendar::{trip_date, trip_date_after};
+use crate::calendar::{pacific_date, trip_date, trip_date_after};
 use crate::db;
 use crate::http::AppState;
 use crate::published::{self, routes_path, schedule_path};
@@ -37,8 +38,10 @@ const RETRY: Duration = Duration::from_secs(60);
 /// it moves every few minutes, mostly without the schedules changing, and
 /// each load is a request per route.
 const NEXT_DAY_RELOAD_MS: i64 = 3_600_000;
-/// How many trip days ahead are recorded (see the top of this file).
+/// How many trip days ahead are fetched when WSF's last published day
+/// isn't known, and the most whatever it says (see the top of this file).
 const LOOK_AHEAD_DAYS: i64 = 14;
+const LOOK_AHEAD_MAX_DAYS: i64 = 200;
 /// A pause between days when looking ahead, to go easy on WSF.
 const LOOK_AHEAD_PAUSE: Duration = Duration::from_secs(1);
 /// Which of our routes each of WSF's goes with: the smallest that calls
@@ -263,6 +266,7 @@ fn assemble(
             let schedule = RouteSchedule {
                 route: route.clone(),
                 days: Vec::new(),
+                published_thru: None,
             };
             (route.clone(), schedule)
         })
@@ -347,12 +351,55 @@ async fn load(
     Ok(whole)
 }
 
-/// Records the days beyond the next, for their history.
-async fn look_ahead(pool: &PgPool, wsf: &Wsf, now_ms: i64) {
-    for days in 2..=LOOK_AHEAD_DAYS {
-        fetch_day(pool, wsf, &trip_date_after(now_ms, days)).await;
+/// The last day WSF has published schedules for, if it says.
+async fn published_thru(wsf: &Wsf) -> Option<String> {
+    match wsf.get("schedule/rest/validdaterange").await {
+        Ok(f) => wsf::parse_valid_thru(&f.body).map(pacific_date),
+        Err(e) => {
+            tracing::warn!("couldn't fetch the published dates: {e:#}");
+            None
+        }
+    }
+}
+
+/// The trip days after the next, up to `thru` (the last WSF has
+/// published) or, not knowing it, `LOOK_AHEAD_DAYS` ahead.
+fn days_ahead(now_ms: i64, thru: Option<&str>) -> Vec<String> {
+    let last = if thru.is_some() {
+        LOOK_AHEAD_MAX_DAYS
+    } else {
+        LOOK_AHEAD_DAYS
+    };
+    (2..=last)
+        .map(|days| trip_date_after(now_ms, days))
+        .take_while(|date| thru.is_none_or(|thru| date.as_str() <= thru))
+        .collect()
+}
+
+/// Fetches the days beyond the next and publishes each, keeping what's
+/// held of a day that doesn't come through whole.
+async fn look_ahead(pool: &PgPool, wsf: &Wsf, state: &AppState, now_ms: i64, thru: Option<&str>) {
+    let ours = match db::route_terminals(pool).await {
+        Ok(ours) if !ours.is_empty() => ours,
+        Ok(_) => return,
+        Err(e) => {
+            tracing::warn!("couldn't look ahead: {e:#}");
+            return;
+        }
+    };
+    let held = state.schedules_ahead();
+    let mut ahead = BTreeMap::new();
+    for date in days_ahead(now_ms, thru) {
+        let answers = fetch_day(pool, wsf, &date).await;
+        let held = held.as_ref().and_then(|h| h.get(&date));
+        let routes = assemble(&ours, vec![(date.clone(), answers)], held);
+        if routes.values().any(|s| !s.days.is_empty()) {
+            ahead.insert(date, routes);
+        }
         tokio::time::sleep(LOOK_AHEAD_PAUSE).await;
     }
+    tracing::info!(days = ahead.len(), "schedules ahead loaded");
+    state.set_schedules_ahead(ahead);
 }
 
 /// Keeps the schedules current: loads each day's for each new trip day,
@@ -361,8 +408,16 @@ pub fn spawn(pool: PgPool, wsf: Arc<Wsf>, state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut today_loaded: Option<Loaded> = None;
         let mut tomorrow_loaded: Option<Loaded> = None;
-        let mut looked_ahead: Option<String> = None;
+        // The trip day and the last published day when last looked ahead.
+        let mut looked_ahead: Option<(String, Option<String>)> = None;
+        let mut thru: Option<String> = None;
         loop {
+            if let Some(found) = published_thru(&wsf).await
+                && thru.as_ref() != Some(&found)
+            {
+                state.set_published_thru(found.clone());
+                thru = Some(found);
+            }
             let flushed_ms = match wsf.get("schedule/rest/cacheflushdate").await {
                 Ok(f) => wsf::parse_flush_date(&f.body),
                 Err(e) => {
@@ -419,9 +474,10 @@ pub fn spawn(pool: PgPool, wsf: Arc<Wsf>, state: Arc<AppState>) {
                     }
                 }
             };
-            if wait == CHECK && !wsf.is_replay() && looked_ahead.as_ref() != Some(&today) {
-                look_ahead(&pool, &wsf, now_ms).await;
-                looked_ahead = Some(today);
+            let looking = (today, thru.clone());
+            if wait == CHECK && !wsf.is_replay() && looked_ahead.as_ref() != Some(&looking) {
+                look_ahead(&pool, &wsf, &state, now_ms, thru.as_deref()).await;
+                looked_ahead = Some(looking);
             }
             tokio::time::sleep(wait).await;
         }
@@ -431,9 +487,28 @@ pub fn spawn(pool: PgPool, wsf: Arc<Wsf>, state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calendar;
     use crate::wsf::{PairSailing, PairSailings};
 
     const MIN_MS: i64 = 60_000;
+
+    #[test]
+    fn looks_ahead_to_the_last_day_published() {
+        // Noon PST on 2026-12-09.
+        let now =
+            calendar::days_from_civil(2026, 12, 9) * calendar::DAY_MS + 20 * calendar::HOUR_MS;
+        let days = days_ahead(now, Some("2026-12-14"));
+        assert_eq!(
+            days,
+            ["2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14"]
+        );
+        assert!(days_ahead(now, Some("2026-12-10")).is_empty());
+        let unknown = days_ahead(now, None);
+        assert_eq!(unknown.len() as i64, LOOK_AHEAD_DAYS - 1);
+        assert_eq!(unknown.last().map(String::as_str), Some("2026-12-23"));
+        let far = days_ahead(now, Some("2099-01-01"));
+        assert_eq!(far.len() as i64, LOOK_AHEAD_MAX_DAYS - 1);
+    }
 
     #[test]
     fn reloads_for_a_new_day_and_when_the_flush_date_moves() {

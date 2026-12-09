@@ -1180,6 +1180,7 @@ mod tests {
             "seattle-bainbridge-island".to_string(),
             ferry_model::api::RouteSchedule {
                 route: "seattle-bainbridge-island".into(),
+                published_thru: None,
                 days: vec![ferry_model::api::ScheduleDay {
                     trip_date: "2026-10-30".into(),
                     season: "Fall 2026".into(),
@@ -1341,6 +1342,7 @@ mod tests {
             "r".to_string(),
             ferry_model::api::RouteSchedule {
                 route: "r".into(),
+                published_thru: None,
                 days: vec![
                     day_of("2026-10-30", 7, &[100 * MIN, 200 * MIN]),
                     day_of("2026-10-31", 7, &[230 * MIN]),

@@ -175,6 +175,8 @@ pub(super) async fn run() -> Result<(), String> {
         },
         older_sailings: Fetches::new(SCHEDULES_KEEP_MS),
         older: None,
+        day_schedules: Fetches::new(SCHEDULES_KEEP_MS),
+        day: None,
         advice_check: Fetches::new(SCHEDULES_KEEP_MS),
         fleet: Fleet::default(),
         terminals: Terminals::default(),
@@ -472,7 +474,7 @@ pub(super) async fn run() -> Result<(), String> {
         &element("finder-page-back")?.into(),
         "click",
         &app,
-        |app, _: web_sys::Event| app.close_older(),
+        |app, _: web_sys::Event| app.close_page(),
     );
     listen(
         &element("finder-page-more")?.into(),
@@ -486,10 +488,21 @@ pub(super) async fn run() -> Result<(), String> {
         &app,
         |app, e: KeyboardEvent| {
             if e.key() == "Escape" {
-                app.close_older();
+                app.close_page();
             }
         },
     );
+    // A day picked for a route's schedule, in its details or on the page.
+    for at in [finder_list.clone(), element("finder-page")?] {
+        listen(&at.into(), "change", &app, |app, e: web_sys::Event| {
+            let input = (e.target())
+                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                .filter(|i| i.has_attribute("data-day-route"));
+            if let Some(input) = input {
+                app.open_day(&input);
+            }
+        });
+    }
     // The map settings, with the key, open from the button beside the
     // search.
     // On phones the credits show two lines; a tap shows them all.

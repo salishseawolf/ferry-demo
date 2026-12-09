@@ -627,6 +627,17 @@ pub fn parse_schedule(json: &str) -> Result<DaySchedule> {
     })
 }
 
+/// A validdaterange answer: the last day schedules are published for, as
+/// a WSF date (that day's local midnight).
+pub fn parse_valid_thru(json: &str) -> Option<i64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Range {
+        date_thru: String,
+    }
+    wsf_date_ms(&serde_json::from_str::<Range>(json).ok()?.date_thru)
+}
+
 /// A cacheflushdate answer: a JSON string holding a WSF date.
 pub fn parse_flush_date(json: &str) -> Option<i64> {
     wsf_date_ms(&serde_json::from_str::<String>(json).ok()?)
@@ -718,6 +729,14 @@ mod tests {
         assert_eq!(pair.sailings[1].vessel_id, None);
         assert_eq!(pair.sailings[1].loading, Loading::Passengers);
         assert!(parse_schedule(r#"{"Message":"bad code"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_the_last_published_day() {
+        let json =
+            r#"{"DateFrom":"/Date(1796112000000-0800)/","DateThru":"/Date(1803884400000-0700)/"}"#;
+        assert_eq!(parse_valid_thru(json), Some(1_803_884_400_000));
+        assert_eq!(parse_valid_thru("{}"), None);
     }
 
     #[test]

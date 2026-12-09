@@ -86,8 +86,22 @@ pub struct Info {
     pub timetables: Vec<Timetable>,
     /// How full car decks leave, by hour, for a route.
     pub load_charts: Vec<LoadChart>,
+    /// A route's schedule for another day, once the days are known.
+    pub day_choice: Option<DayChoice>,
     /// Where to read more, opened in a new tab.
     pub wikipedia: Option<String>,
+}
+
+/// A route's schedule for a day the reader picks, from the current trip
+/// day to the last WSF has published (each `2026-12-24`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DayChoice {
+    /// By index into `routes`.
+    pub route: usize,
+    /// The day picked, if one is.
+    pub date: Option<String>,
+    pub first: String,
+    pub last: String,
 }
 
 /// One terminal's departures coming up, from the published schedule.
@@ -115,15 +129,25 @@ pub struct OlderLink {
     pub title: String,
 }
 
-/// A page of a leg's older sailings, in place of a match's details.
+/// A page in place of a match's details.
 #[derive(Debug, PartialEq)]
-pub struct OlderPage {
+pub struct Page {
     pub title: String,
-    /// Newest first, each trip day under its date.
-    pub rows: Vec<TimetableRow>,
     /// How it stands: still loading, or nothing to show.
     pub status: String,
-    pub more: bool,
+    pub body: PageBody,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PageBody {
+    /// A leg's older sailings, newest first, each trip day under its date;
+    /// and whether there are more.
+    Older { rows: Vec<TimetableRow>, more: bool },
+    /// A route's schedule for a day picked, from each of its terminals.
+    Day {
+        choice: DayChoice,
+        timetables: Vec<Timetable>,
+    },
 }
 
 /// How a sailing went, in the timetable's words.
@@ -710,12 +734,7 @@ impl Scope<'_> {
             .count();
         let hidden = gone > GONE_SHOWN;
         shown.drain(..gone.saturating_sub(GONE_SHOWN));
-        let places = |d: &ferry_model::api::Departure| {
-            (d.stops.iter())
-                .map(|s| self.terminal_name(s.terminal))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let places = |d: &ferry_model::api::Departure| self.places(d);
         let first = places(shown[0].1);
         let one_place = shown.iter().all(|(_, d, _)| places(d) == first);
         let heading = if one_place {
@@ -760,16 +779,7 @@ impl Scope<'_> {
                 } else {
                     When::Later
                 };
-                let marks: Vec<String> = (d.notes.iter())
-                    .filter_map(|&n| day_notes.get(usize::from(n)))
-                    .map(|text| match notes.iter().position(|n| n == text) {
-                        Some(at) => (at + 1).to_string(),
-                        None => {
-                            notes.push(text.clone());
-                            notes.len().to_string()
-                        }
-                    })
-                    .collect();
+                let marks = footnote_marks(d, day_notes, &mut notes);
                 let day_break = (i != day_shown).then(|| {
                     day_shown = i;
                     format!(
@@ -795,7 +805,7 @@ impl Scope<'_> {
                         .and_then(sailed_by)
                         .unwrap_or(&d.vessel)
                         .to_string(),
-                    marks: marks.join(","),
+                    marks,
                     when,
                     cancelled: is_cancelled,
                     advice: (when != When::Gone && !is_cancelled)
@@ -879,7 +889,7 @@ impl Scope<'_> {
 
     /// A page of older sailings from `pages` of them in turn (each newest
     /// first), `loading` while there are more to come.
-    pub fn older_page(&self, title: String, pages: &[&RouteSailings], loading: bool) -> OlderPage {
+    pub fn older_page(&self, title: String, pages: &[&RouteSailings], loading: bool) -> Page {
         let mut rows = Vec::new();
         let mut day: Option<&str> = None;
         for r in pages.iter().flat_map(|p| &p.sailings) {
@@ -913,12 +923,116 @@ impl Scope<'_> {
         } else {
             ""
         };
-        OlderPage {
+        Page {
             title,
-            rows,
             status: status.to_string(),
-            more: !loading && pages.last().is_some_and(|p| p.more),
+            body: PageBody::Older {
+                rows,
+                more: !loading && pages.last().is_some_and(|p| p.more),
+            },
         }
+    }
+
+    /// A page of route `choice.route`'s schedule for the day picked, from
+    /// `schedule` (that day's, as fetched).
+    pub fn day_page(&self, choice: DayChoice, schedule: Loaded<'_, RouteSchedule>) -> Page {
+        let date = choice.date.clone().unwrap_or_default();
+        let name = self
+            .routes
+            .get(choice.route)
+            .map_or("", |r| r.name.as_str());
+        let day = trip_day(&date).unwrap_or_else(|| date.clone());
+        let title = match weekday(&date) {
+            Some(w) => format!("{name} · {w}, {day}"),
+            None => format!("{name} · {day}"),
+        };
+        let found = match schedule {
+            Loaded::Here(s) => s.days.iter().find(|d| d.trip_date == date),
+            _ => None,
+        };
+        let status = match (schedule, found) {
+            (_, Some(_)) => "",
+            (Loaded::Pending, _) => "Loading…",
+            _ => "This day's schedule isn't available right now.",
+        };
+        let timetables = match (found, self.routes.get(choice.route)) {
+            (Some(found), Some(r)) => (r.terminals.iter())
+                .map(|&id| {
+                    let heading = format!("From {}", self.terminal_name(id));
+                    self.day_timetable(heading, found, id)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Page {
+            title,
+            status: status.to_string(),
+            body: PageBody::Day { choice, timetables },
+        }
+    }
+
+    /// Terminal `from`'s departures on `day`, a day picked ahead: all of
+    /// them, the boats only WSF's plan so far.
+    fn day_timetable(&self, heading: String, day: &ScheduleDay, from: u32) -> Timetable {
+        let here = day.terminals.iter().find(|t| t.terminal == from);
+        let mut sailings: Vec<&ferry_model::api::Departure> =
+            here.iter().flat_map(|h| &h.departures).collect();
+        sailings.sort_by_key(|d| d.departs_ms);
+        let day_notes = here.map_or(&[][..], |h| &h.notes[..]);
+        let Some(first) = sailings.first() else {
+            return Timetable {
+                heading,
+                caption: "No sailings scheduled".to_string(),
+                rows: Vec::new(),
+                notes: Vec::new(),
+                older: None,
+            };
+        };
+        let first = self.places(first);
+        let one_place = sailings.iter().all(|d| self.places(d) == first);
+        let heading = if one_place {
+            format!("{heading} to {first}")
+        } else {
+            heading
+        };
+        let caption = match day.season.as_str() {
+            "" => BOATS_MAY_CHANGE.to_string(),
+            season => format!("{season} schedule · {BOATS_MAY_CHANGE}"),
+        };
+        let mut notes = Vec::new();
+        let rows = (sailings.iter())
+            .map(|d| TimetableRow {
+                time: (self.clock)(d.departs_ms as f64),
+                to: if one_place {
+                    String::new()
+                } else {
+                    self.places(d)
+                },
+                vessel: d.vessel.clone(),
+                marks: footnote_marks(d, day_notes, &mut notes),
+                when: When::Later,
+                cancelled: false,
+                advice: None,
+                day_break: None,
+                outcome: None,
+                tentative: true,
+            })
+            .collect();
+        Timetable {
+            heading,
+            caption,
+            rows,
+            notes,
+            older: None,
+        }
+    }
+
+    /// Where a departure calls, in order: "Vashon Island, Southworth".
+    fn places(&self, d: &ferry_model::api::Departure) -> String {
+        (d.stops.iter())
+            .map(|s| self.terminal_name(s.terminal))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// A sailing's advice in words: a sentence, and what its timetable
@@ -1105,12 +1219,25 @@ impl Scope<'_> {
                 self.timetable(heading, i, id)
             })
             .collect();
+        // Another day: from the trip day to the last WSF has published.
+        let day_choice = match self.fetched.schedule(i) {
+            Loaded::Here(s) => s.days.first().zip(s.published_thru.as_ref()),
+            _ => None,
+        }
+        .filter(|(first, last)| first.trip_date <= **last)
+        .map(|(first, last)| DayChoice {
+            route: i,
+            date: None,
+            first: first.trip_date.clone(),
+            last: last.clone(),
+        });
         Info {
             facts,
             lists,
             notices: self.notices(&bulletins),
             timetables,
             load_charts: self.load_charts(self.fetched.route_loads(i)),
+            day_choice,
             wikipedia: None,
         }
     }
@@ -1162,6 +1289,27 @@ fn trip_day(date: &str) -> Option<String> {
     let month: usize = parts.next()?.parse().ok()?;
     let day: u32 = parts.next()?.parse().ok()?;
     Some(format!("{} {day}", MONTHS.get(month.checked_sub(1)?)?))
+}
+
+/// A departure's footnote numbers ("1" or "1,2"), from its day's
+/// `day_notes`: each numbered by where it comes in `notes`, which gains
+/// those not there yet.
+fn footnote_marks(
+    d: &ferry_model::api::Departure,
+    day_notes: &[String],
+    notes: &mut Vec<String>,
+) -> String {
+    (d.notes.iter())
+        .filter_map(|&n| day_notes.get(usize::from(n)))
+        .map(|text| match notes.iter().position(|n| n == text) {
+            Some(at) => (at + 1).to_string(),
+            None => {
+                notes.push(text.clone());
+                notes.len().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The boat that ran a sailing, if one did.
@@ -1244,7 +1392,9 @@ mod dom {
     use wasm_bindgen::JsCast;
     use web_sys::{Document, Element, HtmlInputElement};
 
-    use super::{Entry, Info, OlderPage, OutcomeKind, TimetableRow, Urgency, When};
+    use super::{
+        DayChoice, Entry, Info, OutcomeKind, Page, PageBody, Timetable, TimetableRow, Urgency, When,
+    };
 
     /// How much of the screen the matches take on a phone, where they're a
     /// sheet at the bottom (index.html): a peek at the selected one, half
@@ -1283,7 +1433,7 @@ mod dom {
         /// it last showed, and where the details were scrolled to when it
         /// opened (the list on a desk, the sheet on a phone).
         page: Element,
-        page_built: Option<OlderPage>,
+        page_built: Option<Page>,
         behind_page: (i32, i32),
     }
 
@@ -1310,9 +1460,9 @@ mod dom {
             self.list.owner_document().expect("document")
         }
 
-        /// Shows a page of older sailings over the details, or goes back
-        /// to them just as they were.
-        pub fn set_older(&mut self, page: Option<OlderPage>) {
+        /// Shows a page over the details, or goes back to them just as
+        /// they were.
+        pub fn set_page(&mut self, page: Option<Page>) {
             let fold = self.list.parent_element();
             let Some(page) = page else {
                 if self.page_built.take().is_some() {
@@ -1336,23 +1486,51 @@ mod dom {
             if let Some(el) = select("#finder-page-status") {
                 el.set_text_content(Some(&page.status));
             }
-            if let Some(button) = select("#finder-page-more") {
-                if page.more {
-                    let _ = button.remove_attribute("hidden");
-                } else {
-                    let _ = button.set_attribute("hidden", "");
+            let document = self.document();
+            let show = |el: &Option<Element>, on: bool| {
+                if let Some(el) = el {
+                    let _ = if on {
+                        el.remove_attribute("hidden")
+                    } else {
+                        el.set_attribute("hidden", "")
+                    };
                 }
+            };
+            let (list, more, body) = (
+                select("#finder-page-rows"),
+                select("#finder-page-more"),
+                select("#finder-page-body"),
+            );
+            for el in [&list, &body].into_iter().flatten() {
+                el.set_text_content(None);
             }
-            if let Some(list) = select("#finder-page-rows") {
-                let document = self.document();
-                list.set_text_content(None);
-                let head = add(&document, &list, "li", "head", "");
-                let _ = head.set_attribute("aria-hidden", "true");
-                for label in ["Departs", "How it went", "Vessel"] {
-                    add(&document, &head, "span", "", label);
+            match &page.body {
+                PageBody::Older {
+                    rows,
+                    more: more_on,
+                } => {
+                    show(&list, true);
+                    show(&more, *more_on);
+                    if let Some(list) = &list {
+                        let head = add(&document, list, "li", "head", "");
+                        let _ = head.set_attribute("aria-hidden", "true");
+                        for label in ["Departs", "How it went", "Vessel"] {
+                            add(&document, &head, "span", "", label);
+                        }
+                        for row in rows {
+                            add_row(&document, list, row, true);
+                        }
+                    }
                 }
-                for row in &page.rows {
-                    add_row(&document, &list, row, true);
+                PageBody::Day { choice, timetables } => {
+                    show(&list, false);
+                    show(&more, false);
+                    if let Some(body) = &body {
+                        add_day_picker(&document, body, choice, "Day");
+                        for table in timetables {
+                            add_timetable(&document, body, table, "");
+                        }
+                    }
                 }
             }
             self.page_built = Some(page);
@@ -1633,29 +1811,9 @@ mod dom {
                 .then(|| add(&document, &inner, "div", "schedules", ""));
             for table in &info.timetables {
                 let Some(schedules) = &schedules else { break };
-                let section = add(&document, schedules, "section", "leg", "");
-                add(&document, &section, "h3", "", &table.heading);
-                add(&document, &section, "div", "caption", &table.caption);
-                if table.rows.is_empty() {
-                    if let Some(link) = &table.older {
-                        add_older_button(&document, &section, link);
-                    }
+                let Some(list) = add_timetable(&document, schedules, table, "Arrive by") else {
                     continue;
-                }
-                let list = add(&document, &section, "ol", "timetable", "");
-                // A header that stays put as the rows scroll beneath it.
-                let head = add(&document, &list, "li", "head", "");
-                let _ = head.set_attribute("aria-hidden", "true");
-                for label in ["Departs", "Arrive by", "Vessel"] {
-                    add(&document, &head, "span", "", label);
-                }
-                if let Some(link) = &table.older {
-                    let item = add(&document, &list, "li", "older", "");
-                    add_older_button(&document, &item, link);
-                }
-                for row in &table.rows {
-                    add_row(&document, &list, row, false);
-                }
+                };
                 let _ = list.set_attribute("data-heading", &table.heading);
                 match scrolled_by_reader.get(&table.heading) {
                     Some(&top) => {
@@ -1670,12 +1828,10 @@ mod dom {
                         let _ = list.set_attribute("data-auto", &list.scroll_top().to_string());
                     }
                 }
-                if !table.notes.is_empty() {
-                    let notes = add(&document, &section, "ol", "footnotes", "");
-                    for note in &table.notes {
-                        add(&document, &notes, "li", "", note);
-                    }
-                }
+            }
+            if let Some(choice) = &info.day_choice {
+                let parent = schedules.as_ref().unwrap_or(&inner);
+                add_day_picker(&document, parent, choice, "Schedule for another day");
             }
             for chart in &info.load_charts {
                 let section = add(&document, &inner, "section", "", "");
@@ -1749,6 +1905,68 @@ mod dom {
     /// A new `tag` element in `parent`, with a class and text (WSF's text
     /// only ever as text).
     /// A "See older" button, saying where it leads (read by web/setup.rs).
+    /// A timetable's section in `parent`: its heading and caption, and its
+    /// rows (with the way to older ones) and footnotes, the middle column
+    /// headed `advice`; the list of rows, if it has any.
+    fn add_timetable(
+        document: &Document,
+        parent: &Element,
+        table: &Timetable,
+        advice: &str,
+    ) -> Option<Element> {
+        let section = add(document, parent, "section", "leg", "");
+        add(document, &section, "h3", "", &table.heading);
+        add(document, &section, "div", "caption", &table.caption);
+        if table.rows.is_empty() {
+            if let Some(link) = &table.older {
+                add_older_button(document, &section, link);
+            }
+            return None;
+        }
+        let list = add(document, &section, "ol", "timetable", "");
+        // A header that stays put as the rows scroll beneath it.
+        let head = add(document, &list, "li", "head", "");
+        let _ = head.set_attribute("aria-hidden", "true");
+        for label in ["Departs", advice, "Vessel"] {
+            add(document, &head, "span", "", label);
+        }
+        if let Some(link) = &table.older {
+            let item = add(document, &list, "li", "older", "");
+            add_older_button(document, &item, link);
+        }
+        for row in &table.rows {
+            add_row(document, &list, row, false);
+        }
+        if !table.notes.is_empty() {
+            let notes = add(document, &section, "ol", "footnotes", "");
+            for note in &table.notes {
+                add(document, &notes, "li", "", note);
+            }
+        }
+        Some(list)
+    }
+
+    /// A date field for a route's schedule on another day, labelled
+    /// `label`, from `choice.first` to `choice.last`.
+    fn add_day_picker(document: &Document, parent: &Element, choice: &DayChoice, label: &str) {
+        let field = add(document, parent, "label", "day-pick", "");
+        add(document, &field, "span", "", label);
+        let input = add(document, &field, "input", "", "");
+        for (name, value) in [
+            ("type", "date"),
+            ("min", choice.first.as_str()),
+            ("max", choice.last.as_str()),
+            ("data-day-route", &choice.route.to_string()),
+            ("data-day-first", choice.first.as_str()),
+            ("data-day-last", choice.last.as_str()),
+        ] {
+            let _ = input.set_attribute(name, value);
+        }
+        if let Some(date) = &choice.date {
+            let _ = input.set_attribute("value", date);
+        }
+    }
+
     fn add_older_button(document: &Document, parent: &Element, link: &super::OlderLink) {
         let button = add(document, parent, "button", "older-link", "See older");
         let _ = button.set_attribute("type", "button");
@@ -2300,14 +2518,17 @@ mod tests {
             scope.older_page("Departures".to_string(), &[&older], false)
         });
         assert_eq!(page.title, "Departures");
-        assert!(page.more);
         assert_eq!(page.status, "");
-        let days: Vec<Option<&str>> = page.rows.iter().map(|r| r.day_break.as_deref()).collect();
+        let PageBody::Older { rows, more } = &page.body else {
+            panic!("{page:?}");
+        };
+        assert!(more);
+        let days: Vec<Option<&str>> = rows.iter().map(|r| r.day_break.as_deref()).collect();
         assert_eq!(days, [Some("Friday, Oct 30"), Some("Thursday, Oct 29")]);
         // No telling how it went: nothing claimed.
-        assert_eq!(page.rows[1].outcome, None);
+        assert_eq!(rows[1].outcome, None);
         assert!(
-            page.rows[0]
+            rows[0]
                 .outcome
                 .as_ref()
                 .unwrap()
@@ -2318,11 +2539,89 @@ mod tests {
         let page = with_scope(0.0, &docs, |scope| {
             scope.older_page("Departures".to_string(), &[&older], true)
         });
-        assert_eq!((page.status.as_str(), page.more), ("Loading…", false));
+        assert_eq!(page.status, "Loading…");
+        assert!(matches!(page.body, PageBody::Older { more: false, .. }));
         let page = with_scope(0.0, &docs, |scope| {
             scope.older_page("Departures".to_string(), &[], false)
         });
         assert_eq!(page.status, "No older sailings on record.");
+    }
+
+    #[test]
+    fn shows_a_routes_schedule_for_a_day_picked() {
+        // Vashon (22) on Dec 24: a boat to Fauntleroy (9) and one calling
+        // at Southworth (20) on the way, footnoted; none from Southworth.
+        let schedule: RouteSchedule = serde_json::from_str(
+            r#"{"route":"fauntleroy-vashon-southworth","published_thru":"2027-03-21",
+                "days":[{"trip_date":"2026-12-24","season":"Winter 2027","pdf_url":null,
+                "terminals":[{"terminal":22,"notes":["Holiday schedule"],"departures":[
+                  {"departs_ms":7200000,"vessel_id":1,"vessel":"Kitsap",
+                   "stops":[{"terminal":20,"arrives_ms":null},{"terminal":9,"arrives_ms":null}],
+                   "loading":"both","notes":[0]},
+                  {"departs_ms":3600000,"vessel_id":2,"vessel":"Cathlamet",
+                   "stops":[{"terminal":9,"arrives_ms":null}],"loading":"both","notes":[]}]}]}]}"#,
+        )
+        .unwrap();
+        let routes = [ServiceRoute {
+            name: "Fauntleroy / Vashon / Southworth".to_string(),
+            legs: vec![],
+            terminals: [9, 20, 22].into(),
+        }];
+        let choice = DayChoice {
+            route: 0,
+            date: Some("2026-12-24".to_string()),
+            first: "2026-12-09".to_string(),
+            last: "2027-03-21".to_string(),
+        };
+        let docs = Docs {
+            schedule: Loaded::Here(&schedule),
+            ..Docs::default()
+        };
+        with_scope(0.0, &docs, |scope| {
+            let scope = Scope {
+                routes: &routes,
+                ..*scope
+            };
+            // Offered from the route's details, through the last day
+            // published.
+            let offered = scope.info(Target::Route(0)).day_choice.unwrap();
+            assert_eq!(
+                (offered.first.as_str(), offered.last.as_str(), offered.date),
+                ("2026-12-24", "2027-03-21", None)
+            );
+            let page = scope.day_page(choice.clone(), Loaded::Here(&schedule));
+            assert_eq!(
+                page.title,
+                "Fauntleroy / Vashon / Southworth · Thursday, Dec 24"
+            );
+            assert_eq!(page.status, "");
+            let PageBody::Day { timetables, .. } = &page.body else {
+                panic!("{page:?}");
+            };
+            assert_eq!(timetables.len(), 3);
+            let vashon = &timetables[2];
+            assert_eq!(vashon.caption, "Winter 2027 schedule · boats may change");
+            let rows: Vec<(&str, &str, &str)> = (vashon.rows.iter())
+                .map(|r| (r.time.as_str(), r.vessel.as_str(), r.marks.as_str()))
+                .collect();
+            assert_eq!(rows, [("t1", "Cathlamet", ""), ("t2", "Kitsap", "1")]);
+            assert!(
+                vashon
+                    .rows
+                    .iter()
+                    .all(|r| r.tentative && r.advice.is_none())
+            );
+            assert_eq!(vashon.notes, ["Holiday schedule"]);
+            assert_eq!(timetables[1].caption, "No sailings scheduled");
+            // Loading, then unavailable, it says so.
+            let page = scope.day_page(choice.clone(), Loaded::Pending);
+            assert_eq!(page.status, "Loading…");
+            let page = scope.day_page(choice.clone(), Loaded::Missing);
+            assert_eq!(
+                page.status,
+                "This day's schedule isn't available right now."
+            );
+        });
     }
 
     const HOUR: f64 = 3_600_000.0;

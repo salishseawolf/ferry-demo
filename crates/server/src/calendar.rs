@@ -41,6 +41,31 @@ pub fn trip_date_after(utc_ms: i64, days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// The Pacific calendar date at `utc_ms` (not the trip day, which starts
+/// at 3 AM), as `2026-10-30`.
+pub fn pacific_date(utc_ms: i64) -> String {
+    let (y, m, d) = civil(pacific_day(utc_ms));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Whether `s` is a real date written as `2026-10-30`.
+pub fn is_date(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    let [y, m, d] = parts[..] else {
+        return false;
+    };
+    let digits = |p: &str, n: usize| p.len() == n && p.bytes().all(|c| c.is_ascii_digit());
+    if !(digits(y, 4) && digits(m, 2) && digits(d, 2)) {
+        return false;
+    }
+    let (y, m, d) = (
+        y.parse().unwrap_or(0),
+        m.parse().unwrap_or(0),
+        d.parse().unwrap_or(0),
+    );
+    (1..=12).contains(&m) && civil(days_from_civil(y, m, d)) == (y, m, d)
+}
+
 /// Days since 1970-01-01 of a date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -159,6 +184,27 @@ pub fn holiday(day: i64) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_dates_from_trip_days_and_checks_them() {
+        // 1 AM PST on Dec 25 is still Dec 24's trip day.
+        let utc = days_from_civil(2026, 12, 25) * DAY_MS + 9 * HOUR_MS;
+        assert_eq!(pacific_date(utc), "2026-12-25");
+        assert_eq!(trip_date(utc), "2026-12-24");
+        for good in ["2026-12-24", "2028-02-29"] {
+            assert!(is_date(good), "{good}");
+        }
+        for bad in [
+            "2027-02-29",
+            "2026-13-01",
+            "2026-1-01",
+            "2026-12-24x",
+            "+026-12-24",
+            "",
+        ] {
+            assert!(!is_date(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn knows_the_trip_day_in_pacific_time() {

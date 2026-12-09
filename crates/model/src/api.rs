@@ -198,13 +198,17 @@ pub struct PairStats {
 }
 
 /// `GET /schedule?route=…`: a route's published sailings for the current
-/// trip day and the next, oldest first. A day that's here with no
-/// departures has none published; a day that's missing couldn't be loaded,
-/// so nothing is known about it.
+/// trip day and the next, oldest first; with `&date=2026-12-24`, that trip
+/// day's alone. A day that's here with no departures has none published; a
+/// day that's missing couldn't be loaded, so nothing is known about it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RouteSchedule {
     pub route: String,
     pub days: Vec<ScheduleDay>,
+    /// The last day WSF has published schedules for (`2027-03-21`), once
+    /// known: no later day can be asked for yet.
+    #[serde(default)]
+    pub published_thru: Option<String>,
 }
 
 /// A route's sailings for one trip day (WSF's schedule day, which runs past

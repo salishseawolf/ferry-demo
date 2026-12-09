@@ -30,7 +30,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Element, HtmlCanvasElement, KeyboardEvent, WheelEvent};
 
 use crate::camera::MapCamera;
-use crate::finder::{self, Finder, Scope, Sheet, Target};
+use crate::finder::{self, DayChoice, Finder, Scope, Sheet, Target};
 use crate::fleet::{Fleet, Vessel, dimensions_from, vessels_from};
 use crate::geo::{EARTH_RADIUS_M, LonLat};
 use crate::grid::{KITSAP_SLICE, h3_cell};
@@ -47,7 +47,8 @@ use crate::terrain::MapView;
 use crate::tiles::TerrainLoader;
 use crate::view::{LAYER_CELLS, LAYER_FERRIES, STYLE_CARTOGRAPHIC, STYLE_HYPSOMETRIC};
 use ferry_model::api::{
-    AdviceCheck, LiveNotices, LiveSailings, LiveVessels, Network, RouteSailings, Vessels,
+    AdviceCheck, LiveNotices, LiveSailings, LiveVessels, Network, RouteSailings, RouteSchedule,
+    Vessels,
 };
 use glam::DVec3;
 
@@ -188,6 +189,13 @@ struct OlderView {
     pages: usize,
 }
 
+/// A route's schedule for a day picked, over the details of what's
+/// selected.
+struct DayView {
+    target: Target,
+    choice: DayChoice,
+}
+
 struct App {
     canvas: HtmlCanvasElement,
     /// None when the browser can't draw the map, or stopped being able
@@ -263,6 +271,10 @@ struct App {
     docs: FinderDocs,
     older_sailings: Fetches<RouteSailings>,
     older: Option<OlderView>,
+    /// The schedule for a day picked ("route id|date"), and the page
+    /// showing it.
+    day_schedules: Fetches<RouteSchedule>,
+    day: Option<DayView>,
     /// How arrival advice has held (the debug panel).
     advice_check: Fetches<AdviceCheck>,
     /// The fleet's last report, and a line on how current it is.
@@ -572,6 +584,7 @@ impl App {
         let fresh = [
             self.docs.receive(),
             self.older_sailings.receive("older sailings"),
+            self.day_schedules.receive("day's schedule"),
         ];
         if self.advice_check.receive("advice check") && self.perf.visible {
             self.update_perf_panel();
@@ -721,6 +734,7 @@ impl App {
             }
         }
         self.want_older(target);
+        self.want_day(target);
         let scope = Scope {
             fleet: &self.fleet,
             terminals: &self.terminals,
@@ -736,8 +750,63 @@ impl App {
             let (pages, loading) = self.older_pages(view);
             scope.older_page(view.title.clone(), &pages, loading)
         });
+        let page = older.or_else(|| {
+            let view = self.day.as_ref()?;
+            let key = self.day_key(&view.choice)?;
+            Some(scope.day_page(view.choice.clone(), self.day_schedules.loaded(&key)))
+        });
         self.finder.set_info(info);
-        self.finder.set_older(older);
+        self.finder.set_page(page);
+    }
+
+    /// What a day's schedule is fetched as: "route id|date".
+    fn day_key(&self, choice: &DayChoice) -> Option<String> {
+        let id = self.docs.route_ids.get(choice.route)?;
+        Some(format!("{id}|{}", choice.date.as_deref()?))
+    }
+
+    /// Asks for the schedule the day's page needs; it closes if the
+    /// selection has moved on.
+    fn want_day(&mut self, target: Target) {
+        if self.day.as_ref().is_some_and(|v| v.target != target) {
+            self.day = None;
+        }
+        let Some(view) = &self.day else { return };
+        let (Some(key), Some(date)) = (self.day_key(&view.choice), view.choice.date.as_ref())
+        else {
+            return;
+        };
+        let id = key.split('|').next().unwrap_or_default();
+        let url = format!("api/v1/schedule?route={id}&date={date}");
+        self.day_schedules.want(&key, url);
+    }
+
+    /// Opens (or turns to) the page of a route's schedule for the day just
+    /// picked in a date field; a day outside those published is ignored.
+    fn open_day(&mut self, input: &web_sys::HtmlInputElement) {
+        let date = input.value();
+        let attr = |name: &str| input.get_attribute(name).unwrap_or_default();
+        let (first, last) = (attr("data-day-first"), attr("data-day-last"));
+        let (Ok(route), Some(target)) = (
+            attr("data-day-route").parse::<usize>(),
+            self.finder.entry().map(|e| e.target),
+        ) else {
+            return;
+        };
+        if date.is_empty() || date < first || date > last {
+            return;
+        }
+        self.older = None;
+        self.day = Some(DayView {
+            target,
+            choice: DayChoice {
+                route,
+                date: Some(date),
+                first,
+                last,
+            },
+        });
+        self.show_selection_info();
     }
 
     /// `view`'s pages in hand, and whether more are on their way.
@@ -816,9 +885,10 @@ impl App {
         self.show_selection_info();
     }
 
-    /// Back from the page of older sailings to the details.
-    fn close_older(&mut self) {
+    /// Back from the page over the details to them.
+    fn close_page(&mut self) {
         self.older = None;
+        self.day = None;
         self.show_selection_info();
     }
 

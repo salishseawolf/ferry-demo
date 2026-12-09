@@ -189,7 +189,12 @@
         font: 600 11.5px/1.2 var(--sans); color: var(--ink);
       }
       #finder-page-more { margin-top: 10px; }
-      #finder-page-more[hidden] { display: none; }
+      #finder-page-more[hidden], #finder-page-rows[hidden] { display: none; }
+      /* A route's schedule for another day: a date field. */
+      .day-pick { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; font: 600 11.5px/1.2 var(--sans); }
+      .day-pick input { padding: 4px 6px; border: 1px solid var(--rule); border-radius: 3px; background: var(--paper); font: 600 12px/1.2 var(--mono); color: var(--ink); }
+      .day-pick input:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
+      #finder-page-body .day-pick { margin: 0 0 10px; }
       #finder-page-more:hover, .older-link:hover { border-color: var(--ink); }
       .handle { display: none; }
       #finder-list {
@@ -536,6 +541,7 @@
           <section id="finder-page" aria-labelledby="finder-page-title" hidden>
             <button type="button" id="finder-page-back">‹ Back</button>
             <h3 id="finder-page-title"></h3>
+            <div id="finder-page-body"></div>
             <ol id="finder-page-rows" class="timetable"></ol>
             <div id="finder-page-status" role="status"></div>
             <button type="button" id="finder-page-more" hidden>See older</button>

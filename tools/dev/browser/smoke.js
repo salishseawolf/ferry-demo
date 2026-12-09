@@ -1,8 +1,9 @@
 // Checks the app end to end against the offline stack (`mise run
 // dev:offline`, whose fake WSF has Edmonds / Kingston's schedule and the
 // boats' saved positions), at desk and phone sizes: no page errors, the
-// finder finds a boat, and Kingston's timetable has sailings, arrival
-// advice and a next sailing. Then again without WebGPU: the flat map,
+// finder finds a boat, Kingston's timetable has sailings, arrival
+// advice and a next sailing, and Edmonds / Kingston's schedule opens for a
+// day picked ahead. Then again without WebGPU: the flat map,
 // over the baked basemap if there is one (`mise run tiles:basemap`), and
 // a note offering it back when WebGPU is asked for in the debug panel; and
 // without a 2D canvas either: the boats listed by route in the map's
@@ -93,6 +94,32 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       await page.click("#finder-page-back");
       await wait(300);
       check(`${size}: back to the details`, await page.$eval("#finder-page", (p) => p.hidden));
+    }
+    // Another day's schedule, from a route's details: there and back.
+    await find(page, "edmonds / kingston");
+    const picked = await page.evaluate(() => {
+      const input = document.querySelector("#finder-list .hit.selected .day-pick input");
+      if (!input) return null;
+      const day = new Date(`${input.min}T12:00:00Z`);
+      day.setUTCDate(day.getUTCDate() + 5);
+      input.value = day.toISOString().slice(0, 10);
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return { value: input.value, min: input.min, max: input.max };
+    });
+    check(`${size}: a route offers another day`, !!picked && picked.max > picked.min, JSON.stringify(picked));
+    if (picked) {
+      await wait(2500);
+      const day = await page.evaluate(() => ({
+        shown: !document.getElementById("finder-page").hidden,
+        title: document.getElementById("finder-page-title").textContent,
+        rows: document.querySelectorAll("#finder-page-body .timetable li:not(.head)").length,
+        picker: document.querySelector("#finder-page-body .day-pick input")?.value,
+      }));
+      const ok = day.shown && day.rows > 0 && day.picker === picked.value;
+      check(`${size}: its schedule for that day opens`, ok, `${day.title}, ${day.rows} rows`);
+      await page.click("#finder-page-back");
+      await wait(300);
+      check(`${size}: and back`, await page.$eval("#finder-page", (p) => p.hidden));
     }
     if (phone) await checkSheet(page, check, size);
     check(`${size}: no page errors`, errors.length === 0, errors.slice(0, 3).join(" | "));

@@ -16,6 +16,9 @@ from terminal 20, "13:9>20" for its leg from 9 to 20.
 
 FAKE_WSF_FLUSH_MOVES=1 moves the schedule flush date at every look, as WSF's
 does, to try how the server reloads.
+
+FAKE_WSF_PUBLISHED_DAYS sets how many days ahead schedules are published
+(default 21), as WSF's validdaterange says.
 """
 
 import json
@@ -29,6 +32,7 @@ from zoneinfo import ZoneInfo
 ANSWERS = Path(__file__).parent / "answers"
 DROP = os.environ.get("FAKE_WSF_DROP", "").split()
 FLUSH_MOVES = os.environ.get("FAKE_WSF_FLUSH_MOVES") == "1"
+PUBLISHED_DAYS = int(os.environ.get("FAKE_WSF_PUBLISHED_DAYS", "21"))
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
 VESSELS = {"Kitsap": 6, "Cathlamet": 1, "Salish": 66, "Walla Walla": 36, "Spokane": 32}
@@ -131,6 +135,10 @@ class Handler(BaseHTTPRequestHandler):
             if not FLUSH_MOVES:
                 flushed = flushed.replace(hour=0, minute=0, second=0, microsecond=0)
             body = json.dumps(wsf_date(flushed))
+        elif parts == ["schedule", "rest", "validdaterange"]:
+            today = datetime.now(PACIFIC).replace(hour=0, minute=0, second=0, microsecond=0)
+            thru = today + timedelta(days=PUBLISHED_DAYS)
+            body = json.dumps({"DateFrom": wsf_date(today), "DateThru": wsf_date(thru)})
         elif parts[:3] == ["schedule", "rest", "routes"] and len(parts) == 4:
             body = json.dumps([{"RouteID": r} for r in (13, 6) if str(r) not in DROP])
         elif parts[:3] == ["schedule", "rest", "schedule"] and len(parts) == 5:
