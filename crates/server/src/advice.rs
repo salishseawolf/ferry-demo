@@ -452,10 +452,17 @@ fn unusual(day: i64, special: &HashMap<i64, String>) -> Option<String> {
         .or_else(|| calendar::holiday(day).map(str::to_string))
 }
 
-/// Advice for a sailing to `destination` at `departs_ms` from the record
-/// of the sailings like it: on usual days other than `day`'s (and, live,
-/// before it), for a boat of `capacity` with demand at `pace`, missing it
-/// costing `gap_min`. None with too few sailings like it.
+/// A sailing advice is wanted for: to `destination` at `departs_ms`, on a
+/// boat of `capacity` with demand at `pace`, missing it costing `gap_min`.
+struct Asked {
+    destination: u32,
+    departs_ms: i64,
+    capacity: i32,
+    pace: f64,
+    gap_min: f64,
+}
+
+/// What `advise` found.
 struct Advised {
     decision: Decision,
     sailings: f64,
@@ -466,17 +473,22 @@ struct Advised {
     pace: Option<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Advice for the `asked` sailing from the record of the sailings like it:
+/// on usual days other than its own (and with `earlier_only`, before it).
+/// None with too few sailings like it.
 fn advise(
     records: &[Recorded],
-    destination: u32,
-    departs_ms: i64,
+    asked: &Asked,
     earlier_only: bool,
     special: &HashMap<i64, String>,
-    capacity: i32,
-    pace: f64,
-    gap_min: f64,
 ) -> Option<Advised> {
+    let &Asked {
+        destination,
+        departs_ms,
+        capacity,
+        pace,
+        gap_min,
+    } = asked;
     let day = calendar::pacific_day(departs_ms);
     let minute = calendar::pacific_minute(departs_ms);
     let weekday = calendar::weekday(day);
@@ -867,16 +879,14 @@ fn advise_sailing(
                 pace(&usual, r.past.cars_by(now_lead), now_lead)
             });
         let gap = gap_after(departures, to, departs_ms);
-        let Some(mut advised) = advise(
-            records,
-            to,
+        let asked = Asked {
+            destination: to,
             departs_ms,
-            true,
-            special,
             capacity,
-            pace.unwrap_or(1.0),
-            gap,
-        ) else {
+            pace: pace.unwrap_or(1.0),
+            gap_min: gap,
+        };
+        let Some(mut advised) = advise(records, &asked, true, special) else {
             continue;
         };
         advised.pace = pace;

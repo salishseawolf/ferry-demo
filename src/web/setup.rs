@@ -27,7 +27,7 @@ use crate::view::STYLE_CARTOGRAPHIC;
 use super::bake::{self, Bake};
 use super::debug::Perf;
 use super::dom::{listen, now_ms, page_hidden};
-use super::fetches::Fetches;
+use super::fetches::{Fetches, FinderDocs};
 use super::hex::HexGrid;
 use super::labels::Labels;
 use super::map::Map;
@@ -164,14 +164,17 @@ pub(super) async fn run() -> Result<(), String> {
         vessel_names: HashMap::new(),
         credits,
         credits_base,
-        crossings: Fetches::new(CROSSINGS_KEEP_MS),
-        schedules: Fetches::new(SCHEDULES_KEEP_MS),
-        sailings: Fetches::new(VESSEL_LOADS_KEEP_MS),
+        docs: FinderDocs {
+            route_ids: Vec::new(),
+            crossings: Fetches::new(CROSSINGS_KEEP_MS),
+            schedules: Fetches::new(SCHEDULES_KEEP_MS),
+            sailings: Fetches::new(VESSEL_LOADS_KEEP_MS),
+            route_loads: Fetches::new(CROSSINGS_KEEP_MS),
+            vessel_loads: Fetches::new(VESSEL_LOADS_KEEP_MS),
+            advice: Fetches::new(VESSEL_LOADS_KEEP_MS),
+        },
         older_sailings: Fetches::new(SCHEDULES_KEEP_MS),
         older: None,
-        route_loads: Fetches::new(CROSSINGS_KEEP_MS),
-        vessel_loads: Fetches::new(VESSEL_LOADS_KEEP_MS),
-        advice: Fetches::new(VESSEL_LOADS_KEEP_MS),
         advice_check: Fetches::new(SCHEDULES_KEEP_MS),
         fleet: Fleet::default(),
         terminals: Terminals::default(),
@@ -204,7 +207,6 @@ pub(super) async fn run() -> Result<(), String> {
         ),
         finder_stale: false,
         service_routes: Vec::new(),
-        route_ids: Vec::new(),
         fleet_status: "Loading ferry positions…".into(),
         vessels_due_ms: f64::INFINITY,
         vessels_step_ms: f64::INFINITY,

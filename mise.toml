@@ -38,7 +38,7 @@ podman run -it --rm \
 """"
 
 [tasks.dev]
-description = "Start the dev environment (compose.yaml) on http://localhost:8080, with Postgres on 5432"
+description = "Start the dev environment (compose.yaml) on http://localhost:8180, with Postgres on 5432"
 # The server reads the routes file (a build output, ignored by git).
 depends = ["tiles:routes"]
 run = "op run -- podman compose up --build"

@@ -217,10 +217,50 @@ pub enum When {
 }
 
 /// Something fetched when wanted: not back yet, unavailable, or here.
+#[derive(Default)]
 pub enum Loaded<'a, T> {
     Pending,
+    #[default]
     Missing,
     Here(&'a T),
+}
+
+impl<T> Clone for Loaded<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Loaded<'_, T> {}
+
+/// The documents the details show, fetched from the server when wanted:
+/// routes by index into `Scope::routes`, terminals and boats by WSF id.
+/// Each is missing unless its fetcher says otherwise.
+pub trait Fetched {
+    /// Crossing times on a route.
+    fn crossings(&self, _route: usize) -> Option<&CrossingStats> {
+        None
+    }
+    /// The day's schedule on a route.
+    fn schedule(&self, _route: usize) -> Loaded<'_, RouteSchedule> {
+        Loaded::Missing
+    }
+    /// How a route's sailings from a terminal went.
+    fn sailings(&self, _route: usize, _terminal: u32) -> Loaded<'_, RouteSailings> {
+        Loaded::Missing
+    }
+    /// How full a boat's latest sailings left.
+    fn vessel_loads(&self, _vessel: u32) -> Loaded<'_, VesselLoads> {
+        Loaded::Missing
+    }
+    /// Car deck use on a route.
+    fn route_loads(&self, _route: usize) -> Loaded<'_, LoadStats> {
+        Loaded::Missing
+    }
+    /// When to arrive by car for a terminal's sailings.
+    fn advice(&self, _terminal: u32) -> Loaded<'_, TerminalAdvice> {
+        Loaded::Missing
+    }
 }
 
 /// A notice as listed: its title, when it was updated, and its text.
@@ -238,21 +278,7 @@ pub struct Scope<'a> {
     pub terminals: &'a Terminals,
     pub routes: &'a [ServiceRoute],
     pub legs: &'a [Leg],
-    /// Crossing times on each route (by index into `routes`), once
-    /// they've come from the server.
-    pub crossings: &'a dyn Fn(usize) -> Option<&'a CrossingStats>,
-    /// The day's schedule on each route (by index into `routes`).
-    pub schedules: &'a dyn Fn(usize) -> Loaded<'a, RouteSchedule>,
-    /// How each route's sailings from each terminal went (by index into
-    /// `routes` and WSF id).
-    pub sailings: &'a dyn Fn(usize, u32) -> Loaded<'a, RouteSailings>,
-    /// How full each boat's latest sailings left (by WSF id), and car
-    /// deck use on each route (by index into `routes`).
-    pub vessel_loads: &'a dyn Fn(u32) -> Loaded<'a, VesselLoads>,
-    pub route_loads: &'a dyn Fn(usize) -> Loaded<'a, LoadStats>,
-    /// When to arrive by car for each terminal's sailings (by WSF
-    /// id).
-    pub advice: &'a dyn Fn(u32) -> Loaded<'a, TerminalAdvice>,
+    pub fetched: &'a dyn Fetched,
     pub now_ms: f64,
     pub clock: &'a dyn Fn(f64) -> String,
     pub date_clock: &'a dyn Fn(f64) -> String,
@@ -359,7 +385,7 @@ impl Scope<'_> {
         }
         // How full it left lately, from WSF's counts of car space.
         let mut lists = Vec::new();
-        match (self.vessel_loads)(v.id) {
+        match self.fetched.vessel_loads(v.id) {
             Loaded::Pending => fact("Car deck", "Loading…".to_string()),
             Loaded::Missing => {}
             Loaded::Here(loads) => match loads.sailings.first() {
@@ -548,7 +574,7 @@ impl Scope<'_> {
         }
         // With a reservation, when to arrive and check in (WSF's rules for
         // the route). Each sailing's advice without one is in its row.
-        if let Loaded::Here(advice) = (self.advice)(t.id)
+        if let Loaded::Here(advice) = self.fetched.advice(t.id)
             && let Some(r) = &advice.reservation
         {
             facts.push((
@@ -585,7 +611,7 @@ impl Scope<'_> {
     /// under `heading` (which names the destination, if they all go to
     /// one).
     fn timetable(&self, heading: String, route: usize, from: u32) -> Timetable {
-        let records = match (self.sailings)(route, from) {
+        let records = match self.fetched.sailings(route, from) {
             Loaded::Here(r) => Some(r),
             _ => None,
         };
@@ -605,7 +631,7 @@ impl Scope<'_> {
             rows: Vec::new(),
             notes: Vec::new(),
         };
-        let schedule = match (self.schedules)(route) {
+        let schedule = match self.fetched.schedule(route) {
             Loaded::Pending => return empty(heading, "Loading the schedule…"),
             Loaded::Missing => return empty(heading, "The schedule isn't available right now"),
             Loaded::Here(s) => s,
@@ -715,7 +741,7 @@ impl Scope<'_> {
             format!("No more sailings scheduled through {through}{unknown_after}")
         };
         let mut next_found = false;
-        let advice = match (self.advice)(from) {
+        let advice = match self.fetched.advice(from) {
             Loaded::Here(a) => Some(a),
             _ => None,
         };
@@ -981,7 +1007,7 @@ impl Scope<'_> {
 
     /// Route `r`, `routes[i]`.
     fn route(&self, i: usize, r: &ServiceRoute) -> Info {
-        let crossings = (self.crossings)(i);
+        let crossings = self.fetched.crossings(i);
         let ids: Vec<u32> = r.terminals.iter().copied().collect();
         let names: Vec<String> = ids.iter().map(|&id| self.terminal_name(id)).collect();
         let mut facts = vec![("Terminals".to_string(), names.join(", "))];
@@ -1084,7 +1110,7 @@ impl Scope<'_> {
             lists,
             notices: self.notices(&bulletins),
             timetables,
-            load_charts: self.load_charts((self.route_loads)(i)),
+            load_charts: self.load_charts(self.fetched.route_loads(i)),
             wikipedia: None,
         }
     }
@@ -1251,13 +1277,13 @@ mod dom {
         pub selected: Option<usize>,
         resting: Option<(usize, f64)>,
         /// The details last built, to leave them be when unchanged.
-        built: String,
+        built: Option<Info>,
         sheet: Sheet,
         /// The page of older sailings over the details (#finder-page), what
         /// it last showed, and where the details were scrolled to when it
         /// opened (the list on a desk, the sheet on a phone).
         page: Element,
-        page_built: Option<String>,
+        page_built: Option<OlderPage>,
         behind_page: (i32, i32),
     }
 
@@ -1275,7 +1301,7 @@ mod dom {
                 entries: Vec::new(),
                 selected: None,
                 resting: None,
-                built: String::new(),
+                built: None,
                 sheet: Sheet::Half,
             }
         }
@@ -1286,7 +1312,7 @@ mod dom {
 
         /// Shows a page of older sailings over the details, or goes back
         /// to them just as they were.
-        pub fn set_older(&mut self, page: Option<&OlderPage>) {
+        pub fn set_older(&mut self, page: Option<OlderPage>) {
             let fold = self.list.parent_element();
             let Some(page) = page else {
                 if self.page_built.take().is_some() {
@@ -1299,8 +1325,7 @@ mod dom {
                 }
                 return;
             };
-            let content = format!("{page:?}");
-            if self.page_built.as_ref() == Some(&content) {
+            if self.page_built.as_ref() == Some(&page) {
                 return;
             }
             let opening = self.page_built.is_none();
@@ -1330,7 +1355,7 @@ mod dom {
                     add_row(&document, &list, row, true);
                 }
             }
-            self.page_built = Some(content);
+            self.page_built = Some(page);
             if opening {
                 let fold_scroll = fold.as_ref().map_or(0, |f| f.scroll_top());
                 self.behind_page = (self.list.scroll_top(), fold_scroll);
@@ -1370,7 +1395,7 @@ mod dom {
             self.selected = (!entries.is_empty()).then_some(0);
             self.entries = entries;
             self.resting = None;
-            self.built.clear();
+            self.built = None;
             self.mark();
             self.set_open(!self.entries.is_empty());
             if let Some(root) = self.root() {
@@ -1470,7 +1495,7 @@ mod dom {
                 return false;
             }
             self.selected = Some(i);
-            self.built.clear();
+            self.built = None;
             self.mark();
             true
         }
@@ -1531,9 +1556,8 @@ mod dom {
 
         /// Fills the selected match's details with `info`, if they've
         /// changed, keeping the notices scrolled where they were.
-        pub fn set_info(&mut self, info: &Info) {
-            let content = format!("{info:?}");
-            if content == self.built {
+        pub fn set_info(&mut self, info: Info) {
+            if self.built.as_ref() == Some(&info) {
                 return;
             }
             let Some(i) = self.selected else { return };
@@ -1718,7 +1742,7 @@ mod dom {
                 }
                 list.set_scroll_top(scrolled);
             }
-            self.built = content;
+            self.built = Some(info);
         }
     }
 
@@ -1861,7 +1885,6 @@ mod tests {
                 "pairs":[{"terminals":[8,12],"trips":41,"median_min":31.2,"p90_min":36}]}"#,
         )
         .unwrap();
-        let loaded = |_: usize| Some(&stats);
         // Kingston's sailings, one gone and two to come (now is
         // 1_793_297_887_000), the last with a footnote.
         let schedule: RouteSchedule = serde_json::from_str(
@@ -1880,7 +1903,6 @@ mod tests {
                    "stops":[{"terminal":8,"arrives_ms":null}],"loading":"both","notes":[0]}]}]}]}"#,
         )
         .unwrap();
-        let scheduled = |_: usize| Loaded::Here(&schedule);
         // Kitsap left Kingston (12) 82% full; Kingston to Edmonds 7 AM
         // weekday sailings run full.
         let loads: VesselLoads = serde_json::from_str(
@@ -1896,8 +1918,6 @@ mod tests {
                   {"weekend":false,"hour":9,"sailings":1,"median_load":0.4,"full_share":0.0}]}]}"#,
         )
         .unwrap();
-        let vessel_loads = |_: u32| Loaded::Here(&loads);
-        let route_loads = |_: usize| Loaded::Here(&use_stats);
         // Kingston's next sailing usually fills: arrive 30 minutes early;
         // the one after usually has room.
         let kingston_advice: TerminalAdvice = serde_json::from_str(
@@ -1909,24 +1929,20 @@ mod tests {
                   "advice":{"kind":"room","sailings":9,"basis":"weekdays"}}]}"#,
         )
         .unwrap();
-        let advice = |id: u32| {
-            if id == 12 {
-                Loaded::Here(&kingston_advice)
-            } else {
-                Loaded::Missing
-            }
+        let docs = Docs {
+            crossings: Some(&stats),
+            schedule: Loaded::Here(&schedule),
+            vessel_loads: Loaded::Here(&loads),
+            route_loads: Loaded::Here(&use_stats),
+            advice: Some(&kingston_advice),
+            ..Docs::default()
         };
         let scope = Scope {
             fleet: &fleet,
             terminals: &terminals,
             routes: &routes,
             legs: &[],
-            crossings: &loaded,
-            schedules: &scheduled,
-            sailings: &|_, _| Loaded::Missing,
-            vessel_loads: &vessel_loads,
-            route_loads: &route_loads,
-            advice: &advice,
+            fetched: &docs,
             now_ms: 1_793_297_887_000.0,
             clock: &clock,
             date_clock: &clock,
@@ -2036,14 +2052,14 @@ mod tests {
             ("12 AM".into(), "12 PM".into(), "3 PM".into())
         );
         assert_eq!(scope.info(Target::Vessel(99)), Info::default());
-        let loading = |_: usize| None;
-        let pending = |_: usize| Loaded::Pending;
-        let pending_stats = |_: usize| Loaded::Pending;
+        let pending = Docs {
+            crossings: None,
+            schedule: Loaded::Pending,
+            route_loads: Loaded::Pending,
+            ..docs
+        };
         let scope = Scope {
-            crossings: &loading,
-            schedules: &pending,
-            sailings: &|_, _| Loaded::Missing,
-            route_loads: &pending_stats,
+            fetched: &pending,
             ..scope
         };
         let route = scope.info(Target::Route(0));
@@ -2095,20 +2111,51 @@ mod tests {
             "route": "edmonds-kingston", "days": days,
         }))
         .unwrap();
-        let schedules = |_: usize| Loaded::Here(&schedule);
-        let sailings = |_: usize, _: u32| record.map_or(Loaded::Missing, Loaded::Here);
-        with_scope(now, &schedules, &sailings, |scope| {
+        let docs = Docs {
+            schedule: Loaded::Here(&schedule),
+            sailings: record.map_or(Loaded::Missing, Loaded::Here),
+            ..Docs::default()
+        };
+        with_scope(now, &docs, |scope| {
             scope.timetable("Departures".to_string(), 0, 12)
         })
     }
 
-    /// Calls `f` with a scope holding only the schedules and sailings.
-    fn with_scope<'a, R>(
-        now: f64,
-        schedules: &'a dyn Fn(usize) -> Loaded<'a, RouteSchedule>,
-        sailings: &'a dyn Fn(usize, u32) -> Loaded<'a, RouteSailings>,
-        f: impl Fn(&Scope<'_>) -> R,
-    ) -> R {
+    /// Fetched documents for tests: the same for every route, terminal and
+    /// boat, but advice only for its own terminal.
+    #[derive(Clone, Copy, Default)]
+    struct Docs<'a> {
+        crossings: Option<&'a CrossingStats>,
+        schedule: Loaded<'a, RouteSchedule>,
+        sailings: Loaded<'a, RouteSailings>,
+        vessel_loads: Loaded<'a, VesselLoads>,
+        route_loads: Loaded<'a, LoadStats>,
+        advice: Option<&'a TerminalAdvice>,
+    }
+
+    impl Fetched for Docs<'_> {
+        fn crossings(&self, _: usize) -> Option<&CrossingStats> {
+            self.crossings
+        }
+        fn schedule(&self, _: usize) -> Loaded<'_, RouteSchedule> {
+            self.schedule
+        }
+        fn sailings(&self, _: usize, _: u32) -> Loaded<'_, RouteSailings> {
+            self.sailings
+        }
+        fn vessel_loads(&self, _: u32) -> Loaded<'_, VesselLoads> {
+            self.vessel_loads
+        }
+        fn route_loads(&self, _: usize) -> Loaded<'_, LoadStats> {
+            self.route_loads
+        }
+        fn advice(&self, terminal: u32) -> Loaded<'_, TerminalAdvice> {
+            (self.advice.filter(|a| a.terminal == terminal)).map_or(Loaded::Missing, Loaded::Here)
+        }
+    }
+
+    /// Calls `f` with a scope holding only `docs`.
+    fn with_scope<R>(now: f64, docs: &Docs<'_>, f: impl Fn(&Scope<'_>) -> R) -> R {
         fn clock(ms: f64) -> String {
             format!("t{}", (ms / HOUR) as i64)
         }
@@ -2120,12 +2167,7 @@ mod tests {
             terminals,
             routes: &[],
             legs: &[],
-            crossings: &|_| None,
-            schedules,
-            sailings,
-            vessel_loads: &|_| Loaded::Missing,
-            route_loads: &|_| Loaded::Missing,
-            advice: &|_| Loaded::Missing,
+            fetched: docs,
             now_ms: now,
             clock: &clock,
             date_clock: &clock,
@@ -2253,9 +2295,8 @@ mod tests {
         );
         older.sailings[1].trip_date = "2026-10-29".to_string();
         older.sailings[1].first_vessel = "Puyallup".to_string();
-        let schedules = |_: usize| Loaded::Missing;
-        let sailings = |_: usize, _: u32| Loaded::Missing;
-        let page = with_scope(0.0, &schedules, &sailings, |scope| {
+        let docs = Docs::default();
+        let page = with_scope(0.0, &docs, |scope| {
             scope.older_page("Departures".to_string(), &[&older], false)
         });
         assert_eq!(page.title, "Departures");
@@ -2274,11 +2315,11 @@ mod tests {
                 .contains("Spokane left at")
         );
         // While loading it says so, and offers no more; empty, it says that.
-        let page = with_scope(0.0, &schedules, &sailings, |scope| {
+        let page = with_scope(0.0, &docs, |scope| {
             scope.older_page("Departures".to_string(), &[&older], true)
         });
         assert_eq!((page.status.as_str(), page.more), ("Loading…", false));
-        let page = with_scope(0.0, &schedules, &sailings, |scope| {
+        let page = with_scope(0.0, &docs, |scope| {
             scope.older_page("Departures".to_string(), &[], false)
         });
         assert_eq!(page.status, "No older sailings on record.");

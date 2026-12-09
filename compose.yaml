@@ -1,5 +1,5 @@
 # The dev environment: `mise run dev` brings it up (under `op run`, which
-# resolves the WSDOT access code) on http://localhost:8080.
+# resolves the WSDOT access code) on http://localhost:8180.
 #
 # Every service shares the db service's network namespace, like the
 # containers of a Kubernetes pod: they reach each other on 127.0.0.1, as
@@ -34,7 +34,9 @@ services:
       # Postgres 18's images keep data under a versioned directory here.
       - pgdata:/var/lib/postgresql
     ports:
-      - "127.0.0.1:8080:8080" # the app (web)
+      # The app (web), trunk on 8080 inside; 8180 here leaves the host's
+      # 8080 free for other projects' dev servers.
+      - "127.0.0.1:8180:8080"
       - "127.0.0.1:5432:5432" # Postgres: postgres://ferry:ferry@localhost:5432/ferry
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "ferry", "-d", "ferry"]

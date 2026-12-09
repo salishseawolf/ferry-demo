@@ -4,8 +4,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::finder::Loaded;
+use crate::finder::{Fetched, Loaded};
 use crate::live::{Update, get_json};
+use ferry_model::api::{
+    CrossingStats, LoadStats, RouteSailings, RouteSchedule, TerminalAdvice, VesselLoads,
+};
 use serde::de::DeserializeOwned;
 
 use super::dom::now_ms;
@@ -86,5 +89,68 @@ impl<T: DeserializeOwned + 'static> Fetches<T> {
             Some((Ok(doc), _)) => Loaded::Here(doc),
             Some((Err(_), _)) => Loaded::Missing,
         }
+    }
+}
+
+/// What the finder's details show, fetched as wanted: by route id, by route
+/// id and terminal ("id|terminal"), and by WSF id.
+pub(super) struct FinderDocs {
+    /// Each route's id, by the index the finder knows it by.
+    pub(super) route_ids: Vec<String>,
+    pub(super) crossings: Fetches<CrossingStats>,
+    pub(super) schedules: Fetches<RouteSchedule>,
+    pub(super) sailings: Fetches<RouteSailings>,
+    pub(super) route_loads: Fetches<LoadStats>,
+    pub(super) vessel_loads: Fetches<VesselLoads>,
+    pub(super) advice: Fetches<TerminalAdvice>,
+}
+
+impl FinderDocs {
+    /// Takes in what's come back; says whether anything new did.
+    pub(super) fn receive(&mut self) -> bool {
+        let fresh = [
+            self.crossings.receive("crossing times"),
+            self.schedules.receive("schedule"),
+            self.sailings.receive("sailings"),
+            self.route_loads.receive("car deck use"),
+            self.vessel_loads.receive("boat's loads"),
+            self.advice.receive("arrival advice"),
+        ];
+        fresh.contains(&true)
+    }
+
+    fn by_route<'a, T>(&'a self, route: usize, fetches: &'a Fetches<T>) -> Loaded<'a, T>
+    where
+        T: DeserializeOwned + 'static,
+    {
+        (self.route_ids.get(route)).map_or(Loaded::Missing, |id| fetches.loaded(id))
+    }
+}
+
+impl Fetched for FinderDocs {
+    fn crossings(&self, route: usize) -> Option<&CrossingStats> {
+        (self.route_ids.get(route)).and_then(|id| self.crossings.get(id))
+    }
+
+    fn schedule(&self, route: usize) -> Loaded<'_, RouteSchedule> {
+        self.by_route(route, &self.schedules)
+    }
+
+    fn sailings(&self, route: usize, terminal: u32) -> Loaded<'_, RouteSailings> {
+        (self.route_ids.get(route)).map_or(Loaded::Missing, |id| {
+            self.sailings.loaded(&format!("{id}|{terminal}"))
+        })
+    }
+
+    fn vessel_loads(&self, vessel: u32) -> Loaded<'_, VesselLoads> {
+        self.vessel_loads.loaded(&vessel.to_string())
+    }
+
+    fn route_loads(&self, route: usize) -> Loaded<'_, LoadStats> {
+        self.by_route(route, &self.route_loads)
+    }
+
+    fn advice(&self, terminal: u32) -> Loaded<'_, TerminalAdvice> {
+        self.advice.loaded(&terminal.to_string())
     }
 }

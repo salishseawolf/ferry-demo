@@ -30,7 +30,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Element, HtmlCanvasElement, KeyboardEvent, WheelEvent};
 
 use crate::camera::MapCamera;
-use crate::finder::{self, Finder, Loaded, Scope, Sheet, Target};
+use crate::finder::{self, Finder, Scope, Sheet, Target};
 use crate::fleet::{Fleet, Vessel, dimensions_from, vessels_from};
 use crate::geo::{EARTH_RADIUS_M, LonLat};
 use crate::grid::{KITSAP_SLICE, h3_cell};
@@ -47,14 +47,13 @@ use crate::terrain::MapView;
 use crate::tiles::TerrainLoader;
 use crate::view::{LAYER_CELLS, LAYER_FERRIES, STYLE_CARTOGRAPHIC, STYLE_HYPSOMETRIC};
 use ferry_model::api::{
-    AdviceCheck, CrossingStats, LiveNotices, LiveSailings, LiveVessels, LoadStats, Network,
-    RouteSailings, RouteSchedule, TerminalAdvice, VesselLoads, Vessels,
+    AdviceCheck, LiveNotices, LiveSailings, LiveVessels, Network, RouteSailings, Vessels,
 };
 use glam::DVec3;
 
 use debug::Perf;
 use dom::{clock, date_clock, now_ms, page_hidden, request_frame, show_error};
-use fetches::Fetches;
+use fetches::{Fetches, FinderDocs};
 use fit::Flight;
 use gestures::{Glide, Press};
 use hex::HexGrid;
@@ -259,20 +258,12 @@ struct App {
     /// The data credits (#credits): the terrain's, then the network's.
     credits: Element,
     credits_base: String,
-    /// Crossing times, schedules and car deck use, by route id;
-    /// how full boats' latest sailings left, by WSF id.
-    crossings: Fetches<CrossingStats>,
-    schedules: Fetches<RouteSchedule>,
-    /// How each route's sailings from each terminal went today, and the
-    /// older ones being looked through.
-    sailings: Fetches<RouteSailings>,
+    /// What the finder's details show, and the older sailings being
+    /// looked through.
+    docs: FinderDocs,
     older_sailings: Fetches<RouteSailings>,
     older: Option<OlderView>,
-    route_loads: Fetches<LoadStats>,
-    vessel_loads: Fetches<VesselLoads>,
-    /// When to arrive by car, by terminal id; and how that advice has
-    /// held (the debug panel).
-    advice: Fetches<TerminalAdvice>,
+    /// How arrival advice has held (the debug panel).
     advice_check: Fetches<AdviceCheck>,
     /// The fleet's last report, and a line on how current it is.
     fleet: Fleet,
@@ -305,7 +296,6 @@ struct App {
     finder: Finder,
     finder_stale: bool,
     service_routes: Vec<ServiceRoute>,
-    route_ids: Vec<String>,
     /// When moving boats next need a redraw (animation frame time, ms),
     /// and how long after a frame that is, as the last frame found.
     vessels_due_ms: f64,
@@ -515,7 +505,7 @@ impl App {
                 terminals: r.terminals.iter().copied().collect(),
             })
             .collect();
-        self.route_ids = network.routes.iter().map(|r| r.id.clone()).collect();
+        self.docs.route_ids = network.routes.iter().map(|r| r.id.clone()).collect();
         let credits = network.attribution.join(" · ");
         self.credits.set_inner_html(&if credits.is_empty() {
             self.credits_base.clone()
@@ -549,7 +539,7 @@ impl App {
     /// Asks the server when to arrive by car at terminal `id`.
     fn want_advice(&mut self, id: u32) {
         let url = format!("api/v1/advice?terminal={id}");
-        self.advice.want(&id.to_string(), url);
+        self.docs.advice.want(&id.to_string(), url);
     }
 
     /// Asks the server for route `r`'s crossing times and schedule, and
@@ -561,30 +551,27 @@ impl App {
         for &t in &terminals {
             self.want_advice(t);
         }
-        let Some(id) = self.route_ids.get(r) else {
+        let Some(id) = self.docs.route_ids.get(r) else {
             return;
         };
         for &t in &terminals {
             let url = format!("api/v1/sailings?route={id}&terminal={t}");
-            self.sailings.want(&format!("{id}|{t}"), url);
+            self.docs.sailings.want(&format!("{id}|{t}"), url);
         }
         let url = format!("api/v1/stats/crossings?route={id}");
-        self.crossings.want(id, url);
-        self.schedules
+        self.docs.crossings.want(id, url);
+        self.docs
+            .schedules
             .want(id, format!("api/v1/schedule?route={id}"));
-        self.route_loads
+        self.docs
+            .route_loads
             .want(id, format!("api/v1/stats/loads?route={id}"));
     }
 
     fn receive_fetches(&mut self) {
         let fresh = [
-            self.crossings.receive("crossing times"),
-            self.schedules.receive("schedule"),
-            self.sailings.receive("sailings"),
+            self.docs.receive(),
             self.older_sailings.receive("older sailings"),
-            self.route_loads.receive("car deck use"),
-            self.vessel_loads.receive("boat's loads"),
-            self.advice.receive("arrival advice"),
         ];
         if self.advice_check.receive("advice check") && self.perf.visible {
             self.update_perf_panel();
@@ -730,42 +717,16 @@ impl App {
             }
             Target::Vessel(id) => {
                 let url = format!("api/v1/loads?vessel={id}");
-                self.vessel_loads.want(&id.to_string(), url);
+                self.docs.vessel_loads.want(&id.to_string(), url);
             }
         }
         self.want_older(target);
-        let ids = &self.route_ids;
-        let (crossings, schedules) = (&self.crossings, &self.schedules);
-        let sailings_of = &self.sailings;
-        let sailings = |r: usize, t: u32| {
-            ids.get(r).map_or(Loaded::Missing, |id| {
-                sailings_of.loaded(&format!("{id}|{t}"))
-            })
-        };
-        let crossing = |r: usize| ids.get(r).and_then(|id| crossings.get(id));
-        let schedule = |r: usize| {
-            ids.get(r)
-                .map_or(Loaded::Missing, |id| schedules.loaded(id))
-        };
-        let (route_loads, vessel_loads) = (&self.route_loads, &self.vessel_loads);
-        let route_load = |r: usize| {
-            ids.get(r)
-                .map_or(Loaded::Missing, |id| route_loads.loaded(id))
-        };
-        let vessel_load = |id: u32| vessel_loads.loaded(&id.to_string());
-        let advice = &self.advice;
-        let terminal_advice = |id: u32| advice.loaded(&id.to_string());
         let scope = Scope {
             fleet: &self.fleet,
             terminals: &self.terminals,
             routes: &self.service_routes,
             legs: &self.legs,
-            crossings: &crossing,
-            schedules: &schedule,
-            sailings: &sailings,
-            vessel_loads: &vessel_load,
-            route_loads: &route_load,
-            advice: &terminal_advice,
+            fetched: &self.docs,
             now_ms: js_sys::Date::now(),
             clock: &clock,
             date_clock: &date_clock,
@@ -775,8 +736,8 @@ impl App {
             let (pages, loading) = self.older_pages(view);
             scope.older_page(view.title.clone(), &pages, loading)
         });
-        self.finder.set_info(&info);
-        self.finder.set_older(older.as_ref());
+        self.finder.set_info(info);
+        self.finder.set_older(older);
     }
 
     /// `view`'s pages in hand, and whether more are on their way.
@@ -784,7 +745,7 @@ impl App {
         let mut pages = Vec::new();
         let mut before = view.before_ms;
         for _ in 0..view.pages {
-            let Some(id) = self.route_ids.get(view.route) else {
+            let Some(id) = self.docs.route_ids.get(view.route) else {
                 break;
             };
             let key = format!("{id}|{}|{before}", view.terminal);
@@ -807,7 +768,7 @@ impl App {
             self.older = None;
         }
         let Some(view) = &self.older else { return };
-        let Some(id) = self.route_ids.get(view.route).cloned() else {
+        let Some(id) = self.docs.route_ids.get(view.route).cloned() else {
             return;
         };
         let (route_terminal, pages) = (format!("{id}|{}", view.terminal), view.pages);

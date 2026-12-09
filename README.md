@@ -32,7 +32,7 @@ The tools are pinned with [mise](https://mise.jdx.dev); the services run with Po
 mise run dev
 ```
 
-That starts the app on http://localhost:8080, with the server and Postgres beside it. Live data needs a WSDOT Traveler API access code in `WSDOT_API_KEY`. The terrain tiles are built separately (`mise run tiles:elevation`, a large download) or come from the published tiles image. The basemap for browsers without a GPU is baked from them with the app running (`mise run tiles:basemap`, a few minutes); bake it again whenever the terrain or its styling changes, before `tiles:publish`.
+That starts the app on http://localhost:8180, with the server and Postgres beside it. Live data needs a WSDOT Traveler API access code in `WSDOT_API_KEY`. The terrain tiles are built separately (`mise run tiles:elevation`, a large download) or come from the published tiles image. The basemap for browsers without a GPU is baked from them with the app running (`mise run tiles:basemap`, a few minutes); bake it again whenever the terrain or its styling changes, before `tiles:publish`.
 
 Other tasks:
 
