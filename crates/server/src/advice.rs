@@ -345,6 +345,26 @@ fn guidance(departs_ms: i64, reservations: bool, holiday: bool, counted: bool) -
     }
 }
 
+/// How early (min) to be in line for a sailing with `advice`: where there
+/// usually is room, the least the advice ever asks.
+pub fn lead_min(departs_ms: i64, advice: &Advice) -> u32 {
+    match advice {
+        Advice::Guidance { lead_min, .. } => *lead_min,
+        Advice::Room { .. } => LATEST_LEAD_MIN,
+        Advice::ArriveBy { arrive_by_ms, .. } => {
+            ((departs_ms - arrive_by_ms).max(0) / 60_000) as u32
+        }
+    }
+}
+
+/// How early (min) to be at `terminal` for a sailing leaving then, by
+/// WSF's guidance: for days the advice doesn't cover.
+pub fn guidance_lead_min(terminal: u32, departs_ms: i64) -> u32 {
+    let holiday = calendar::holiday(calendar::pacific_day(departs_ms)).is_some();
+    let advice = guidance(departs_ms, takes_reservations(terminal), holiday, false);
+    lead_min(departs_ms, &advice)
+}
+
 /// A sailing's counts as recorded: when it was to leave, to where, and
 /// how it went.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -787,14 +807,21 @@ pub async fn publish(
     terminals.sort_unstable();
     terminals.dedup();
     let mut docs = HashMap::new();
+    let mut leads = HashMap::new();
     for terminal in terminals {
         let days = departures_by_day(&schedules, terminal);
         let records = book.records(pool, terminal, now_ms).await?;
         let advice = advise_terminal(terminal, &days, &records, &special, now_ms);
         record_given(pool, &advice, now_ms).await?;
+        for s in &advice.sailings {
+            let lead = lead_min(s.departs_ms, &s.advice);
+            let held = leads.entry((terminal, s.departs_ms)).or_insert(lead);
+            *held = (*held).max(lead);
+        }
         docs.insert(terminal, Doc::json(&advice));
     }
     state.set_advice(docs, now_ms + PUBLISH_EVERY_MS);
+    state.set_advice_leads(leads);
     Ok(true)
 }
 

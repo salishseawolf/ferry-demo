@@ -19,9 +19,8 @@ mod fares;
 mod history;
 mod http;
 mod live;
-// Served by `/plan` from phase 6 (docs/trip-planner.md); tested until then.
-#[allow(dead_code)]
 mod plan;
+mod planning;
 mod published;
 mod reference;
 mod sailings;
@@ -98,6 +97,7 @@ async fn main() -> Result<()> {
     };
     live::spawn(wsf.clone(), pool.clone(), state.clone());
     advice::spawn(pool.clone(), state.clone());
+    planning::spawn(pool.clone(), state.clone());
     // Schedules are fetched by date, which a replay file can't answer.
     if let Some(wsf) = wsf.as_ref().filter(|w| !w.is_replay()) {
         schedule::spawn(pool.clone(), wsf.clone(), state.clone());

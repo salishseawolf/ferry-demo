@@ -538,6 +538,107 @@ pub struct QuoteLine {
     pub cents: u32,
 }
 
+/// `GET /plan?from=…&to=…`: ways to go from one terminal to another on a
+/// trip day's published sailings, changing boats where two routes meet;
+/// with a stay, there and back again. A car with its driver unless asked
+/// otherwise (see `Party`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub from: u32,
+    pub to: u32,
+    /// The trip day, `2026-12-24`.
+    pub date: String,
+    /// The first sailing leaves at this time or later.
+    pub depart_after_ms: i64,
+    pub mode: Mode,
+    pub party: Party,
+    pub stay: Option<PlanStay>,
+    /// The first few, first leaving first.
+    pub options: Vec<PlanOption>,
+}
+
+/// How the party travels. Walking on would also take the sailings that
+/// load passengers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Car,
+}
+
+/// How long to stay at the far end of a round trip.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanStay {
+    AtLeast { min: u32 },
+    BackBy { ms: i64 },
+}
+
+/// One way to go, and with a stay, back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanOption {
+    pub out: PlanTrip,
+    pub back: Option<PlanTrip>,
+    /// From driving off at the far end to being in line to come back.
+    pub stay_ms: Option<i64>,
+    /// The chance of missing any connection, either way; None where one
+    /// has no record to go on.
+    pub miss_chance: Option<f64>,
+    /// Every leg's fare for the party; None where one isn't known.
+    pub fare_cents: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanTrip {
+    /// When to be at the first terminal.
+    pub arrive_by_ms: i64,
+    pub departs_ms: i64,
+    pub arrives_ms: i64,
+    /// Time ashore between boats.
+    pub wait_ms: i64,
+    pub miss_chance: Option<f64>,
+    pub fare_cents: Option<u32>,
+    pub legs: Vec<PlanLeg>,
+    /// Each change of boat, after the leg of the same index.
+    pub connections: Vec<PlanConnection>,
+}
+
+/// A ferry ride, from boarding to driving off.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanLeg {
+    pub route: String,
+    pub from: u32,
+    pub to: u32,
+    pub departs_ms: i64,
+    pub arrives_ms: i64,
+    /// WSF published no arrival time: it's from the usual crossing time.
+    pub arrival_estimated: bool,
+    pub vessel: String,
+    /// Boarding where WSF takes reservations: without one, the car waits
+    /// on standby.
+    pub reservations: bool,
+    /// The schedule's footnotes for the sailing.
+    pub notes: Vec<String>,
+    pub fare_cents: Option<u32>,
+}
+
+/// A change of boat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanConnection {
+    pub terminal: u32,
+    /// When to be in line for the next boat.
+    pub arrive_by_ms: i64,
+    /// From the incoming boat's arrival to then.
+    pub slack_min: i64,
+    /// The chance of missing it, from how late boats like the incoming one
+    /// have left; None with no record.
+    pub miss_chance: Option<f64>,
+    /// How many past sailings that's from, and whether that's few.
+    pub observations: u32,
+    pub few_observations: bool,
+    /// The next boat the same way, if this one's missed.
+    pub next_departs_ms: Option<i64>,
+}
+
 /// The body of every error response, with a matching HTTP status.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApiError {

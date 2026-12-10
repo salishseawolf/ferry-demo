@@ -1,0 +1,555 @@
+//! `/plan` (docs/trip-planner.md, phase 6): the planner's search (`plan`)
+//! over what the server holds. The sailings are the published schedules
+//! for the trip day and the days after it a trip may reach; the arrive-by
+//! lead at a terminal is the advice's where it covers the sailing (today
+//! and tomorrow), WSF's guidance otherwise; fares are WSF's (`fares`). How
+//! late sailings have left and the usual crossing times come from the
+//! history, summed up hourly (`History`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use ferry_model::api::{Mode, Party, Plan, PlanOption, PlanStay, ScheduleDay};
+use sqlx::PgPool;
+
+use crate::advice::{self, guidance_lead_min};
+use crate::calendar::{self, DAY_MS, HOUR_MS, date_of, day_of, pacific_day, pacific_minute};
+use crate::fares;
+use crate::http::AppState;
+use crate::plan::{self, Inputs, Lateness, Query, Ride, Stay, Trip};
+
+/// How far back the history goes for lateness, and for crossing times.
+const LATENESS_DAYS: i32 = 56;
+const CROSSING_DAYS: i32 = 30;
+/// How often the history is summed up again, and after a failure.
+const HISTORY_EVERY: Duration = Duration::from_secs(3600);
+const HISTORY_RETRY: Duration = Duration::from_secs(300);
+/// The longest stay asked for (min), and how far ahead a "back by" may be
+/// (trip days after the first).
+pub const MAX_STAY_MIN: u32 = 3 * 24 * 60;
+const MAX_BACK_DAYS: i64 = 3;
+/// WSF's trip day starts at 3 AM: a clock time before is the next
+/// calendar day's.
+const DAY_STARTS_MIN: i64 = 3 * 60;
+const MINUTES_A_DAY: i64 = 24 * 60;
+
+/// A sailing that was to leave: the minute of the day, and how many
+/// minutes late it left, or None if WSF cancelled it.
+type PastSailing = (i64, Option<i32>);
+
+/// The history the planner judges connections by.
+#[derive(Debug, Default)]
+pub struct History {
+    /// Sailings that were to leave in the last `LATENESS_DAYS`, by (from,
+    /// to): the minute of the day they were to leave, and how many minutes
+    /// late they left, or None for one WSF cancelled. A cancelled sailing
+    /// naming no destination goes under `to` 0.
+    sailings: HashMap<(u32, u32), Vec<PastSailing>>,
+    /// The usual crossing minutes between two terminals, either way, by
+    /// (lower id, higher id).
+    pub crossing_min: HashMap<(u32, u32), f64>,
+}
+
+impl History {
+    /// How sailings like `ride` have left: those from its terminal to its
+    /// next stop within `advice::ALIKE_MIN` of its time of day. How late a
+    /// boat leaves is taken for how late it arrives.
+    pub fn lateness(&self, ride: &Ride) -> Lateness {
+        let minute = pacific_minute(ride.departs_ms);
+        let alike = |m: i64| {
+            let apart = (m - minute).rem_euclid(MINUTES_A_DAY);
+            apart.min(MINUTES_A_DAY - apart) <= advice::ALIKE_MIN
+        };
+        let mut lateness = Lateness::default();
+        for to in [ride.stops[0].terminal, 0] {
+            let past = self
+                .sailings
+                .get(&(ride.from, to))
+                .map_or(&[][..], Vec::as_slice);
+            for (_, late) in past.iter().filter(|(m, _)| alike(*m)) {
+                match late {
+                    Some(min) => lateness.late_min.push(*min),
+                    None => lateness.cancelled += 1,
+                }
+            }
+        }
+        lateness
+    }
+}
+
+/// Sums up the history (see `History`).
+async fn load_history(pool: &PgPool) -> Result<History> {
+    let left: Vec<(i32, i32, i64, i32)> = sqlx::query_as(
+        "SELECT departing, arriving, (extract(epoch FROM scheduled_departure) * 1000)::bigint,
+             round(extract(epoch FROM left_dock - scheduled_departure) / 60)::integer
+         FROM trips
+         WHERE scheduled_departure >= now() - make_interval(days => $1)",
+    )
+    .bind(LATENESS_DAYS)
+    .fetch_all(pool)
+    .await?;
+    let cancelled: Vec<(i32, i32, i64)> = sqlx::query_as(
+        "SELECT terminal_id, destination_id, (extract(epoch FROM departs_at) * 1000)::bigint
+         FROM sailing_space
+         WHERE departs_at >= now() - make_interval(days => $1) AND departs_at < now()
+         GROUP BY 1, 2, 3
+         HAVING bool_or(cancelled)",
+    )
+    .bind(LATENESS_DAYS)
+    .fetch_all(pool)
+    .await?;
+    let crossings: Vec<(i32, i32, f64)> = sqlx::query_as(
+        "SELECT LEAST(departing, arriving), GREATEST(departing, arriving),
+             percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM arrived_at - left_dock))
+         FROM trips
+         WHERE arrived_at > left_dock AND left_dock >= now() - make_interval(days => $1)
+         GROUP BY 1, 2",
+    )
+    .bind(CROSSING_DAYS)
+    .fetch_all(pool)
+    .await?;
+    let mut history = History::default();
+    let sailings = left
+        .into_iter()
+        .map(|(f, t, ms, late)| (f, t, ms, Some(late)));
+    let sailings = sailings.chain(cancelled.into_iter().map(|(f, t, ms)| (f, t, ms, None)));
+    for (from, to, ms, late) in sailings {
+        let key = (from as u32, to as u32);
+        history
+            .sailings
+            .entry(key)
+            .or_default()
+            .push((pacific_minute(ms), late));
+    }
+    history.crossing_min = (crossings.into_iter())
+        .map(|(a, b, seconds)| ((a as u32, b as u32), seconds / 60.0))
+        .collect();
+    Ok(history)
+}
+
+/// Keeps the history's summary current.
+pub fn spawn(pool: PgPool, state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            let wait = match load_history(&pool).await {
+                Ok(history) => {
+                    let pairs = history.sailings.len();
+                    tracing::info!(pairs, "planning history summed up");
+                    state.set_plan_history(history);
+                    HISTORY_EVERY
+                }
+                Err(e) => {
+                    tracing::warn!("planning history not summed up: {e:#}");
+                    HISTORY_RETRY
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+}
+
+/// A `/plan` query, read and checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub from: u32,
+    pub to: u32,
+    pub date: String,
+    pub depart_after_ms: i64,
+    pub mode: Mode,
+    pub party: Party,
+    pub stay: Option<PlanStay>,
+}
+
+impl Asked {
+    /// The same for every way of asking the same thing.
+    pub fn key(&self) -> String {
+        let p = &self.party;
+        let stay = match self.stay {
+            None => String::new(),
+            Some(PlanStay::AtLeast { min }) => format!("&stay_min={min}"),
+            Some(PlanStay::BackBy { ms }) => format!("&back_by={ms}"),
+        };
+        format!(
+            "plan?from={}&to={}&after={}&mode={:?}&vehicle={:?}&senior={}&a={}&s={}&y={}{stay}",
+            self.from,
+            self.to,
+            self.depart_after_ms,
+            self.mode,
+            p.vehicle,
+            p.senior_driver,
+            p.adults,
+            p.seniors,
+            p.youth
+        )
+    }
+
+    /// The trip days whose sailings a trip may take.
+    fn days(&self) -> Vec<String> {
+        let first = day_of(&self.date).expect("checked");
+        let last = match self.stay {
+            None => first + 1,
+            Some(PlanStay::AtLeast { min }) => {
+                first + (i64::from(min) + MINUTES_A_DAY - 1) / MINUTES_A_DAY + 1
+            }
+            Some(PlanStay::BackBy { ms }) => trip_day(ms),
+        };
+        (first..=last).map(date_of).collect()
+    }
+}
+
+/// The trip day (a day number) at `utc_ms`.
+fn trip_day(utc_ms: i64) -> i64 {
+    day_of(&calendar::trip_date(utc_ms)).expect("a trip date is a date")
+}
+
+/// The instant `clock` (`09:30`, Pacific) on trip day `day`: before 3 AM,
+/// on the calendar day after.
+fn at_clock(day: i64, clock: &str) -> Option<i64> {
+    let (h, m) = clock.split_once(':')?;
+    let digits = |s: &str| s.len() == 2 && s.bytes().all(|c| c.is_ascii_digit());
+    if !(digits(h) && digits(m)) {
+        return None;
+    }
+    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let minute = h * 60 + m;
+    let day = if minute < DAY_STARTS_MIN {
+        day + 1
+    } else {
+        day
+    };
+    let local_ms = day * DAY_MS + minute * 60_000;
+    // The offset where that local time falls (Pacific is 7 or 8 hours
+    // behind): a guess from 8 hours on, near enough but within an hour of
+    // a change of clocks.
+    Some(local_ms - calendar::pacific_offset_ms(local_ms + 8 * HOUR_MS))
+}
+
+/// Reads a `/plan` query, asked at `now_ms`: `from` and `to` (WSF ids),
+/// `date` (a trip day, today's by default), `after` (`09:30`, Pacific, on
+/// that day: now by default for today, else the day's start), `mode`
+/// (`car`), the party (`fares::parse_party`), and for a round trip
+/// `stay_min` (minutes) or `back_by` (`18:00` on the day, or
+/// `2026-12-26T18:00`).
+pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, String> {
+    let terminal = |name| params.get(name).and_then(|t| t.parse::<u32>().ok());
+    let (Some(from), Some(to)) = (terminal("from"), terminal("to")) else {
+        return Err("Give two terminals by their WSF ids, as ?from=…&to=…".into());
+    };
+    if from == to {
+        return Err("from and to are different terminals".into());
+    }
+    let today = calendar::trip_date(now_ms);
+    let date = params.get("date").cloned().unwrap_or_else(|| today.clone());
+    let Some(day) = day_of(&date) else {
+        return Err("Give the date as ?date=2026-12-24".into());
+    };
+    let depart_after_ms = match params.get("after") {
+        Some(clock) => at_clock(day, clock).ok_or("Give after as a time, ?after=09:30")?,
+        None if date == today => now_ms,
+        None => at_clock(day, "03:00").expect("a clock time"),
+    };
+    let mode = match params.get("mode").map(String::as_str) {
+        None | Some("car") => Mode::Car,
+        Some(_) => return Err("mode is car (walking on is to come)".into()),
+    };
+    let party = fares::parse_party(params)?;
+    let stay = match (params.get("stay_min"), params.get("back_by")) {
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err("Give stay_min or back_by, not both".into()),
+        (Some(min), None) => {
+            let min = (min.parse().ok())
+                .filter(|m| (1..=MAX_STAY_MIN).contains(m))
+                .ok_or(format!(
+                    "stay_min is a whole number from 1 to {MAX_STAY_MIN}"
+                ))?;
+            Some(PlanStay::AtLeast { min })
+        }
+        (None, Some(by)) => {
+            let ms = match by.split_once('T') {
+                Some((date, clock)) => day_of(date).and_then(|d| at_clock(d, clock)),
+                None => at_clock(day, by),
+            };
+            let ms = ms.ok_or("Give back_by as 18:00, or 2026-12-26T18:00")?;
+            if ms <= depart_after_ms {
+                return Err("back_by is after the time to leave".into());
+            }
+            if trip_day(ms) > day + MAX_BACK_DAYS {
+                return Err(format!("back_by is at most {MAX_BACK_DAYS} days on"));
+            }
+            Some(PlanStay::BackBy { ms })
+        }
+    };
+    Ok(Asked {
+        from,
+        to,
+        date,
+        depart_after_ms,
+        mode,
+        party,
+        stay,
+    })
+}
+
+/// Why a plan can't be had.
+#[derive(Debug, PartialEq)]
+pub enum Refused {
+    /// The schedules for the day haven't loaded yet.
+    Loading,
+    /// A day gone, or not yet published.
+    NotPublished(String),
+}
+
+/// The plan for `asked`, at `now_ms`, from what `state` holds.
+pub fn answer(state: &AppState, asked: &Asked, now_ms: i64) -> Result<Plan, Refused> {
+    let today = calendar::trip_date(now_ms);
+    if asked.date < today {
+        let why = format!("Trips are planned from today ({today}) on");
+        return Err(Refused::NotPublished(why));
+    }
+    if let Some(thru) = state.published_thru().filter(|thru| asked.date > *thru) {
+        let why = format!(
+            "WSF hasn't published schedules for {} yet; they run through {thru}",
+            asked.date
+        );
+        return Err(Refused::NotPublished(why));
+    }
+    let mut days: Vec<(String, ScheduleDay)> = Vec::new();
+    for (i, date) in asked.days().iter().enumerate() {
+        match state.day_schedules(date) {
+            Some(routes) => days.extend(routes),
+            // Without the first day there's nothing to plan; a later one
+            // not loaded or published just isn't there to take.
+            None if i == 0 => return Err(Refused::Loading),
+            None => {}
+        }
+    }
+    let history = state.plan_history().unwrap_or_default();
+    let refs: Vec<(&str, &ScheduleDay)> = days.iter().map(|(r, d)| (r.as_str(), d)).collect();
+    let rides = plan::rides(&refs, &history.crossing_min);
+    let leads = state.advice_leads();
+    let lead_min = |terminal: u32, departs_ms: i64| {
+        (leads.as_ref())
+            .and_then(|l| l.get(&(terminal, departs_ms)).copied())
+            .unwrap_or_else(|| guidance_lead_min(terminal, departs_ms))
+    };
+    let lateness = |ride: &Ride| history.lateness(ride);
+    let held_fares = state.fares();
+    let fare_cents = |from: u32, to: u32, departs_ms: i64| {
+        let table = held_fares.as_ref()?.table(pacific_day(departs_ms))?;
+        let quote = fares::quote(&table.get(&(from, to))?.items, &asked.party)?;
+        Some(quote.cents)
+    };
+    let inputs = Inputs {
+        rides: &rides,
+        lead_min: &lead_min,
+        lateness: &lateness,
+        fare_cents: &fare_cents,
+    };
+    let query = Query {
+        from: asked.from,
+        to: asked.to,
+        depart_after_ms: asked.depart_after_ms,
+        mode: asked.mode,
+    };
+    let one_way = |t: Trip| PlanOption {
+        out: t.to_api(),
+        back: None,
+        stay_ms: None,
+        miss_chance: t.miss_chance,
+        fare_cents: t.fare_cents,
+    };
+    let options = match asked.stay {
+        None => plan::plan(&inputs, &query)
+            .into_iter()
+            .map(one_way)
+            .collect(),
+        Some(stay) => {
+            let stay = match stay {
+                PlanStay::AtLeast { min } => Stay::AtLeastMin(min),
+                PlanStay::BackBy { ms } => Stay::BackByMs(ms),
+            };
+            (plan::round_trips(&inputs, &query, stay).into_iter())
+                .map(|r| PlanOption {
+                    out: r.out.to_api(),
+                    back: Some(r.back.to_api()),
+                    stay_ms: Some(r.stay_ms),
+                    miss_chance: r.miss_chance,
+                    fare_cents: r.fare_cents,
+                })
+                .collect()
+        }
+    };
+    Ok(Plan {
+        from: asked.from,
+        to: asked.to,
+        date: asked.date.clone(),
+        depart_after_ms: asked.depart_after_ms,
+        mode: asked.mode,
+        party: asked.party.clone(),
+        stay: asked.stay,
+        options,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calendar::days_from_civil;
+    use crate::plan::RideStop;
+    use ferry_model::api::Loading;
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        (pairs.iter())
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Noon, Pacific standard time, on 2026-12-10.
+    fn noon() -> i64 {
+        days_from_civil(2026, 12, 10) * DAY_MS + 20 * HOUR_MS
+    }
+
+    #[test]
+    fn reads_clock_times_on_the_trip_day() {
+        let day = days_from_civil(2026, 12, 10);
+        assert_eq!(at_clock(day, "12:00"), Some(noon()));
+        // 1 AM belongs to the trip day before.
+        assert_eq!(at_clock(day, "01:00"), Some(noon() + 13 * HOUR_MS));
+        // Daylight time: noon is 19:00 UTC.
+        let july = days_from_civil(2026, 7, 4);
+        assert_eq!(at_clock(july, "12:00"), Some(july * DAY_MS + 19 * HOUR_MS));
+        for bad in ["9:30", "24:00", "12:60", "noon", ""] {
+            assert_eq!(at_clock(day, bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_a_query() {
+        let asked = parse(&params(&[("from", "9"), ("to", "20")]), noon()).unwrap();
+        assert_eq!(asked.date, "2026-12-10");
+        assert_eq!(asked.depart_after_ms, noon());
+        assert_eq!((asked.mode, asked.stay), (Mode::Car, None));
+        assert_eq!(asked.days(), ["2026-12-10", "2026-12-11"]);
+        // Another day: from its start, unless said.
+        let later = parse(
+            &params(&[("from", "9"), ("to", "20"), ("date", "2026-12-12")]),
+            noon(),
+        )
+        .unwrap();
+        assert_eq!(later.depart_after_ms, noon() + 2 * DAY_MS - 9 * HOUR_MS);
+        let round = params(&[
+            ("from", "9"),
+            ("to", "20"),
+            ("after", "08:00"),
+            ("stay_min", "1500"),
+        ]);
+        let round = parse(&round, noon()).unwrap();
+        assert_eq!(round.stay, Some(PlanStay::AtLeast { min: 1500 }));
+        assert_eq!(
+            round.days(),
+            ["2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13"]
+        );
+        let back = params(&[("from", "9"), ("to", "20"), ("back_by", "2026-12-11T18:00")]);
+        let back = parse(&back, noon()).unwrap();
+        let by = noon() + DAY_MS + 6 * HOUR_MS;
+        assert_eq!(back.stay, Some(PlanStay::BackBy { ms: by }));
+        assert_eq!(back.days(), ["2026-12-10", "2026-12-11"]);
+        // Asked alike, keyed alike.
+        let again = parse(
+            &params(&[("to", "20"), ("from", "9"), ("vehicle", "car")]),
+            noon(),
+        );
+        assert_eq!(again.unwrap().key(), asked.key());
+        for bad in [
+            &[("from", "9")][..],
+            &[("from", "9"), ("to", "9")],
+            &[("from", "9"), ("to", "20"), ("date", "12/24")],
+            &[("from", "9"), ("to", "20"), ("after", "9")],
+            &[("from", "9"), ("to", "20"), ("mode", "walk")],
+            &[("from", "9"), ("to", "20"), ("adults", "x")],
+            &[("from", "9"), ("to", "20"), ("stay_min", "0")],
+            &[
+                ("from", "9"),
+                ("to", "20"),
+                ("stay_min", "60"),
+                ("back_by", "18:00"),
+            ],
+            &[("from", "9"), ("to", "20"), ("back_by", "11:00")],
+            &[("from", "9"), ("to", "20"), ("back_by", "2026-12-20T18:00")],
+        ] {
+            assert!(parse(&params(bad), noon()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn judges_a_sailing_by_those_like_it() {
+        let history = History {
+            sailings: HashMap::from([
+                (
+                    (9, 22),
+                    vec![
+                        (720, Some(3)),
+                        (730, Some(10)),
+                        (740, Some(1)),
+                        (800, Some(30)),
+                    ],
+                ),
+                ((9, 0), vec![(715, None)]),
+                ((9, 20), vec![(720, Some(40))]),
+            ]),
+            crossing_min: HashMap::new(),
+        };
+        let ride = Ride {
+            route: "fauntleroy-vashon-southworth".into(),
+            from: 9,
+            departs_ms: noon(),
+            stops: vec![RideStop {
+                terminal: 22,
+                arrives_ms: noon() + 20 * 60_000,
+                estimated: false,
+            }],
+            vessel: "Kitsap".into(),
+            loading: Loading::Both,
+            notes: vec![],
+        };
+        let lateness = history.lateness(&ride);
+        assert_eq!(lateness.late_min, [3, 10]);
+        assert_eq!(lateness.cancelled, 1);
+    }
+
+    #[tokio::test]
+    async fn sums_up_the_history() {
+        let Some(db) = crate::db::tests::Scratch::new().await else {
+            return;
+        };
+        // Yesterday's noon boat left 4 minutes late and took 20; one the day
+        // before was cancelled; one a year ago is past counting.
+        for sql in [
+            "INSERT INTO trips (vessel_id, departing, arriving, scheduled_departure, left_dock, arrived_at)
+             VALUES (1, 9, 22, now() - interval '1 day', now() - interval '1 day' + interval '4 minutes',
+                     now() - interval '1 day' + interval '24 minutes'),
+                    (1, 9, 22, now() - interval '1 year', now() - interval '1 year', NULL)",
+            "INSERT INTO sailing_space (terminal_id, departs_at, destination_id, observed_at,
+                 drive_up, capacity, oversold, cancelled)
+             VALUES (9, now() - interval '2 days', 0, now() - interval '3 days', 10, 100, false, false),
+                    (9, now() - interval '2 days', 0, now() - interval '2 days', 0, 100, false, true)",
+        ] {
+            sqlx::query(sql).execute(&db.pool).await.unwrap();
+        }
+        let history = load_history(&db.pool).await.unwrap();
+        let late: Vec<Option<i32>> = (history.sailings[&(9, 22)].iter()).map(|s| s.1).collect();
+        assert_eq!(late, [Some(4)]);
+        assert_eq!(history.sailings[&(9, 0)].len(), 1);
+        assert_eq!(history.sailings[&(9, 0)][0].1, None);
+        assert_eq!(
+            history.crossing_min.get(&(9, 22)).map(|m| m.round()),
+            Some(20.0)
+        );
+        db.finish().await;
+    }
+}

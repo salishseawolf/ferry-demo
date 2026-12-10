@@ -18,7 +18,10 @@
 
 use std::collections::HashMap;
 
-use ferry_model::api::{Loading, ScheduleDay};
+pub use ferry_model::api::Mode;
+use ferry_model::api::{
+    Loading, PlanConnection as Connection, PlanLeg as Leg, PlanTrip, ScheduleDay,
+};
 
 use crate::advice::takes_reservations;
 
@@ -33,13 +36,6 @@ const ONWARD_TRIES: usize = 2;
 /// Fewer past sailings than this to judge a connection by is flagged.
 pub const FEW_OBSERVATIONS: u32 = 10;
 const MINUTE_MS: i64 = 60_000;
-
-/// How the party travels. Walking on would also take the sailings that
-/// load passengers only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Car,
-}
 
 /// A published sailing, as the planner sees it.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,40 +186,19 @@ impl Trip {
             .map(|w| w[1].departs_ms - w[0].arrives_ms)
             .sum()
     }
-}
-
-/// A ferry ride, from boarding to driving off.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Leg {
-    pub route: String,
-    pub from: u32,
-    pub to: u32,
-    pub departs_ms: i64,
-    pub arrives_ms: i64,
-    pub arrival_estimated: bool,
-    pub vessel: String,
-    /// Boarding where WSF takes reservations: without one, the car waits
-    /// on standby.
-    pub reservations: bool,
-    pub notes: Vec<String>,
-    pub fare_cents: Option<u32>,
-}
-
-/// A change of boat.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Connection {
-    pub terminal: u32,
-    /// When to be in line for the next boat.
-    pub arrive_by_ms: i64,
-    /// From the incoming boat's arrival to then.
-    pub slack_min: i64,
-    /// The chance of missing it, from how late boats like the incoming one
-    /// have run; None with no record.
-    pub miss_chance: Option<f64>,
-    /// How many past sailings that's from (few under `FEW_OBSERVATIONS`).
-    pub observations: u32,
-    /// The next boat the same way, if this one's missed.
-    pub next_departs_ms: Option<i64>,
+    /// As served.
+    pub fn to_api(&self) -> PlanTrip {
+        PlanTrip {
+            arrive_by_ms: self.arrive_by_ms,
+            departs_ms: self.departs_ms(),
+            arrives_ms: self.arrives_ms(),
+            wait_ms: self.wait_ms(),
+            miss_chance: self.miss_chance,
+            fare_cents: self.fare_cents,
+            legs: self.legs.clone(),
+            connections: self.connections.clone(),
+        }
+    }
 }
 
 /// A ride taken, to its stop at index `alight`.
@@ -401,6 +376,7 @@ fn trip(network: &Network, inputs: &Inputs, path: &[Taken]) -> Trip {
                 slack_min,
                 miss_chance: lateness.miss_chance(slack_min as f64),
                 observations: lateness.observations(),
+                few_observations: lateness.observations() < FEW_OBSERVATIONS,
                 next_departs_ms: network.next_after(next),
             }
         })

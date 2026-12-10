@@ -155,10 +155,33 @@ Done 2026-12-09 (`plan::round_trips`, pure and unit-tested like phase 4):
 
 ### 6. API
 
-- `GET /api/v1/plan?from=&to=&date=&depart_after=&mode=car&vehicle=&passengers=&stay_min=|back_by=`
-- Memoized per normalized query, like the stats documents.
-- This endpoint costs more than the others: settle its rate limit with the
-  cluster side before release.
+Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
+
+- **Query:** `from`, `to` (WSF ids), `date` (a trip day, today's by
+  default), `after` (`09:30` Pacific on that day; now for today, else the
+  day's start), `mode=car`, the party as for `/fares`, and for a round trip
+  `stay_min` (up to 3 days) or `back_by` (`18:00` on the day, or
+  `2026-12-26T18:00`, up to 3 days on). `after` bounds the first
+  sailing's departure, not when to be in line for it.
+- **Answer:** `Plan`, its `options` each a way there, and with a stay a way
+  back, with legs, connections, risk, fares and the stay.
+- **Sailings:** the published schedules for the trip day and the next (or,
+  with a stay, each day it may reach); 503 while the first day is loading,
+  404 `not_published` for a day gone or not yet published.
+- **Leads:** the advice's arrive-by lead for each sailing it covers (today
+  and tomorrow, kept as it's published every minute), WSF's guidance for
+  other days (busy times and holidays as the advice takes them).
+- **History,** summed up hourly in memory: each sailing that was to leave in
+  the last 56 days, by terminal pair, with its time of day and how late it
+  left (`trips`), or that WSF cancelled (`sailing_space`); sailings "like"
+  one leave within 15 minutes of its time of day, any day of the week.
+  Usual crossing times are the last 30 days' medians.
+- **Memoized** per normalized query for its max-age: a minute for today
+  (the advice moves), 10 minutes for other days.
+- **Rate limit: still to settle with the cluster side before the UI ships
+  it.** A plan takes well under a millisecond of search plus copying the
+  day's schedules, and repeats are memoized, so the risk is many distinct
+  queries rather than any one.
 
 ### 7. UI
 

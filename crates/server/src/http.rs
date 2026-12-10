@@ -16,7 +16,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use ferry_model::api::{ApiError, ErrorBody, RouteSchedule};
+use ferry_model::api::{ApiError, ErrorBody, RouteSchedule, ScheduleDay};
 use serde::Serialize;
 use tower_http::compression::CompressionLayer;
 
@@ -25,6 +25,7 @@ use crate::calendar;
 use crate::db;
 use crate::fares::{self, FareSeasons};
 use crate::live::{Feed, Published};
+use crate::planning::{self, History};
 use crate::stats;
 use crate::wsf::now_ms;
 
@@ -43,6 +44,10 @@ const LOADS_MAX_LIMIT: u32 = 50;
 const SCHEDULE_MAX_AGE_S: u32 = 600;
 /// Fares change by the season.
 const FARES_MAX_AGE_S: u32 = 3600;
+/// Plans for today follow the advice, worked out every minute; for days
+/// ahead, the schedules, checked every 10 minutes.
+const PLAN_TODAY_MAX_AGE_S: u32 = 60;
+const PLAN_MAX_AGE_S: u32 = 600;
 /// Boat positions are fetched every 10 s and retried within the minute: an
 /// answer older than this means recording has stopped.
 const RECORDING_MAX_AGE_S: i64 = 120;
@@ -78,6 +83,8 @@ type Schedules = HashMap<String, Arc<Doc>>;
 type DaysAhead = BTreeMap<String, HashMap<String, RouteSchedule>>;
 /// Each terminal's advice document, by WSF id.
 type AdviceDocs = HashMap<u32, Arc<Doc>>;
+/// The arrive-by lead (min) for each sailing, by terminal and departure.
+pub type Leads = HashMap<(u32, i64), u32>;
 
 /// What the server serves, as it stands.
 #[derive(Default)]
@@ -98,6 +105,11 @@ pub struct AppState {
     advice: RwLock<Option<(Arc<AdviceDocs>, i64)>>,
     /// WSF's fares, by season, once loaded.
     fares: RwLock<Option<Arc<FareSeasons>>>,
+    /// The arrive-by lead (min) the advice gives each sailing, by terminal
+    /// and departure, for the planner.
+    advice_leads: RwLock<Option<Arc<Leads>>>,
+    /// The history the planner judges connections by, once summed up.
+    plan_history: RwLock<Option<Arc<History>>>,
     /// Each live feed's latest document, by `Feed::index`.
     live: [RwLock<Option<Arc<Published>>>; 3],
     /// Whether the database answered at the last check.
@@ -168,6 +180,47 @@ impl AppState {
         *self.advice.write().unwrap() = Some((Arc::new(docs), next_ms));
     }
 
+    pub fn set_advice_leads(&self, leads: Leads) {
+        *self.advice_leads.write().unwrap() = Some(Arc::new(leads));
+    }
+
+    pub fn advice_leads(&self) -> Option<Arc<Leads>> {
+        self.advice_leads.read().unwrap().clone()
+    }
+
+    pub fn set_plan_history(&self, history: History) {
+        *self.plan_history.write().unwrap() = Some(Arc::new(history));
+    }
+
+    pub fn plan_history(&self) -> Option<Arc<History>> {
+        self.plan_history.read().unwrap().clone()
+    }
+
+    /// The last day WSF has published schedules for, once known.
+    pub fn published_thru(&self) -> Option<String> {
+        self.published_thru.read().unwrap().clone()
+    }
+
+    /// Every route's schedule for the trip day `date`, by route id: from
+    /// the two days held whole, or the days ahead. None when neither has
+    /// it (still loading, gone, or not published).
+    pub fn day_schedules(&self, date: &str) -> Option<Vec<(String, ScheduleDay)>> {
+        let pick = |routes: &HashMap<String, RouteSchedule>| -> Vec<(String, ScheduleDay)> {
+            (routes.iter())
+                .filter_map(|(route, s)| {
+                    let day = s.days.iter().find(|d| d.trip_date == date)?;
+                    Some((route.clone(), day.clone()))
+                })
+                .collect()
+        };
+        let near = self.route_schedules().map(|held| pick(&held));
+        if let Some(found) = near.filter(|f| !f.is_empty()) {
+            return Some(found);
+        }
+        let ahead = self.schedules_ahead()?;
+        ahead.get(date).map(pick)
+    }
+
     pub fn set_fares(&self, fares: FareSeasons) {
         *self.fares.write().unwrap() = Some(Arc::new(fares));
     }
@@ -227,6 +280,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/loads", get(loads))
         .route("/advice", get(advice))
         .route("/fares", get(fares))
+        .route("/plan", get(plan))
         .route("/stats/advice", get(advice_check))
         .route("/stats/loads", get(load_stats))
         .route("/live", get(live_all))
@@ -390,6 +444,40 @@ async fn fares(
     match held.fares(from, to, &date, party, calendar::pacific_day(now)) {
         Ok(found) => serve(Some(Doc::json(&found)), FARES_MAX_AGE_S, &headers),
         Err(why) => error(StatusCode::NOT_FOUND, why.code, &why.message),
+    }
+}
+
+/// `/plan?from=…&to=…`: ways to go (see `planning::parse` for the rest of
+/// the query), each worked out at most once while fresh.
+async fn plan(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let now = now_ms();
+    let asked = match planning::parse(&params, now) {
+        Ok(asked) => asked,
+        Err(why) => return error(StatusCode::BAD_REQUEST, "bad_request", &why),
+    };
+    let key = asked.key();
+    if let Some((doc, left_s)) = state.cached_stats(&key) {
+        return serve(Some(doc), left_s, &headers);
+    }
+    match planning::answer(&state, &asked, now) {
+        Ok(found) => {
+            let max_age_s = if asked.date == calendar::trip_date(now) {
+                PLAN_TODAY_MAX_AGE_S
+            } else {
+                PLAN_MAX_AGE_S
+            };
+            let doc = Doc::json(&found);
+            state.cache_stats(key, doc.clone(), max_age_s);
+            serve(Some(doc), max_age_s, &headers)
+        }
+        Err(planning::Refused::Loading) => serve(None, 1, &headers),
+        Err(planning::Refused::NotPublished(why)) => {
+            error(StatusCode::NOT_FOUND, "not_published", &why)
+        }
     }
 }
 
@@ -1017,6 +1105,71 @@ mod tests {
         }
         let (_, _, body) = get(&state, &unpublished, None).await;
         assert!(body.contains("not_published"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn serves_plans() {
+        use ferry_model::api::{Departure, Loading, Plan, Stop, TerminalDepartures};
+        let state = Arc::new(AppState::default());
+        let path = "/api/v1/plan?from=9&to=22";
+        assert_eq!(
+            get(&state, path, None).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Boats from Fauntleroy to Vashon in an hour and in two.
+        let now = now_ms();
+        let departure = |hours: i64| Departure {
+            departs_ms: now + hours * calendar::HOUR_MS,
+            vessel_id: Some(1),
+            vessel: "Cathlamet".into(),
+            stops: vec![Stop {
+                terminal: 22,
+                arrives_ms: Some(now + hours * calendar::HOUR_MS + 20 * 60_000),
+            }],
+            loading: Loading::Both,
+            notes: vec![],
+        };
+        let day = ScheduleDay {
+            trip_date: calendar::trip_date(now),
+            season: "Winter 2026".into(),
+            pdf_url: None,
+            terminals: vec![TerminalDepartures {
+                terminal: 9,
+                departures: vec![departure(1), departure(2)],
+                notes: vec![],
+            }],
+        };
+        let schedule = RouteSchedule {
+            route: "fauntleroy-vashon-southworth".into(),
+            days: vec![day],
+            published_thru: None,
+        };
+        state.set_schedules(HashMap::from([(schedule.route.clone(), schedule)]));
+        let (status, headers, body) = get(&state, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=60");
+        let plan: Plan = serde_json::from_str(&body).unwrap();
+        let departs: Vec<i64> = plan.options.iter().map(|o| o.out.departs_ms).collect();
+        assert_eq!(
+            departs,
+            [now + calendar::HOUR_MS, now + 2 * calendar::HOUR_MS]
+        );
+        // No fares loaded: not known.
+        assert_eq!(plan.options[0].fare_cents, None);
+        // Asked again while fresh: the same document.
+        let (_, again, _) = get(&state, path, None).await;
+        assert_eq!(again[header::ETAG], headers[header::ETAG]);
+        let gone = format!("{path}&date={}", calendar::trip_date_after(now, -1));
+        for (path, status) in [
+            ("/api/v1/plan?from=9", StatusCode::BAD_REQUEST),
+            (
+                "/api/v1/plan?from=9&to=22&stay_min=0",
+                StatusCode::BAD_REQUEST,
+            ),
+            (gone.as_str(), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(get(&state, path, None).await.0, status, "{path}");
+        }
     }
 
     #[tokio::test]
