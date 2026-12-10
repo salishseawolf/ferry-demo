@@ -103,20 +103,40 @@ Done 2026-12-09 (`crates/server/src/fares.rs`):
 
 ### 4. Planner core (`crates/server/src/plan.rs`)
 
-- Pure and unit-tested: a RAPTOR-style search over the day's sailings, one
-  round per extra ferry. Changes happen only at a terminal both sailings
-  use.
-- **Transfer rule (car):** a sailing can be caught when arrival at its
-  terminal is no later than departure minus the arrive-by lead from advice.
-- **Options:** the best set trading off arrival time, number of ferries,
-  total waiting and risk, about five at most.
-- **Risk per connection:** from history, the incoming leg's delay
-  distribution and cancellation rate against the slack ("missed about 1 in
-  12; next boat 40 min later").
-- **Flags:** reservation routes (with how full drive-up usually is),
-  sailings with notices, few observations.
-- **Queries:** depart-after first; the shapes leave room for arrive-by
-  ("last boat home") later.
+Done 2026-12-09: pure and unit-tested; `/plan` (phase 6) is its first
+user.
+
+- **Search:** from each sailing leaving the first terminal at or after the
+  time asked, follow each boat to its stops and change boats there, trying
+  the first two catchable sailings per route and next stop, at most 4
+  ferries and 4 hours between boats. Exhaustive over sensible trips
+  rather than a RAPTOR: the network is small (a dense five-island mesh
+  plans in under a millisecond). A car stays aboard through a boat's
+  stops (one ferry), never passes a terminal twice, and takes no sailing
+  that loads passengers only.
+- **Transfer rule (car):** a sailing can be caught when the incoming boat
+  arrives by its departure less the arrive-by lead at that terminal. The
+  first sailing is the one leaving at or after the time asked; the trip
+  says when to be there for it.
+- **Options:** those no other beats on leaving later, arriving sooner,
+  fewer ferries and less chance of a miss (an unknown chance counts as the
+  worst), the first 5 by departure. Each carries its wait ashore and fare
+  (legs' one-way fares added, unknown if any is).
+- **Risk per connection:** how late sailings like the incoming one left,
+  taken as how late it arrives, and how many didn't go, against the slack:
+  the chance of a miss, how many sailings that's from (under 10 flagged
+  as few), and the next boat the same way. A trip's chance is that of
+  missing any connection.
+- **Flags:** a leg boarding where WSF takes reservations, its schedule
+  footnotes, an arrival estimated from the usual crossing time (WSF
+  leaves some out; a stop with neither is left out).
+- **Left for phase 6, which gathers the inputs:** the lead at each
+  terminal (today's advice, WSF's guidance for other days, which needs
+  `advice::guidance` made public), each incoming sailing's lateness from
+  the history (by route, terminal and time of day), usual crossing times
+  (`stats::crossings`), fares, and how full drive-up usually is on
+  reservation routes.
+- **Queries:** depart-after only; arrive-by ("last boat home") later.
 
 ### 5. Round trips
 

@@ -19,6 +19,9 @@ mod fares;
 mod history;
 mod http;
 mod live;
+// Served by `/plan` from phase 6 (docs/trip-planner.md); tested until then.
+#[allow(dead_code)]
+mod plan;
 mod published;
 mod reference;
 mod sailings;

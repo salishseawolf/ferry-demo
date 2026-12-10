@@ -303,10 +303,16 @@ pub const CHECK_MAX_DAYS: u32 = 60;
 /// standby. As the user gave it (2026-10-30), over WSF's reservations
 /// page then, which asked 45 to 60 minutes for the San Juans.
 fn reservation_advice(terminal: u32) -> Option<ReservationAdvice> {
-    matches!(terminal, 1 | 10 | 11 | 13 | 15 | 17 | 18).then_some(ReservationAdvice {
+    takes_reservations(terminal).then_some(ReservationAdvice {
         arrive_min: [30, 45],
         check_in_min: 30,
     })
+}
+
+/// Whether WSF takes vehicle reservations from `terminal`: Anacortes, the
+/// San Juan Islands, and Port Townsend / Coupeville.
+pub fn takes_reservations(terminal: u32) -> bool {
+    matches!(terminal, 1 | 10 | 11 | 13 | 15 | 17 | 18)
 }
 
 /// WSF's general guidance on arriving (to the tollbooth), where there's
