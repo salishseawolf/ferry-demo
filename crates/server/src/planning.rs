@@ -156,7 +156,7 @@ pub struct Asked {
     pub from: u32,
     pub to: u32,
     pub date: String,
-    pub depart_after_ms: i64,
+    pub ready_ms: i64,
     pub mode: Mode,
     pub party: Party,
     pub stay: Option<PlanStay>,
@@ -175,7 +175,7 @@ impl Asked {
             "plan?from={}&to={}&after={}&mode={:?}&vehicle={:?}&senior={}&a={}&s={}&y={}{stay}",
             self.from,
             self.to,
-            self.depart_after_ms,
+            self.ready_ms,
             self.mode,
             p.vehicle,
             p.senior_driver,
@@ -231,7 +231,8 @@ fn at_clock(day: i64, clock: &str) -> Option<i64> {
 
 /// Reads a `/plan` query, asked at `now_ms`: `from` and `to` (WSF ids),
 /// `date` (a trip day, today's by default), `after` (`09:30`, Pacific, on
-/// that day: now by default for today, else the day's start), `mode`
+/// that day: now by default for today, else the day's start; when the car
+/// can be at the first terminal), `mode`
 /// (`car`), the party (`fares::parse_party`), and for a round trip
 /// `stay_min` (minutes) or `back_by` (`18:00` on the day, or
 /// `2026-12-26T18:00`).
@@ -248,7 +249,7 @@ pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, Str
     let Some(day) = day_of(&date) else {
         return Err("Give the date as ?date=2026-12-24".into());
     };
-    let depart_after_ms = match params.get("after") {
+    let ready_ms = match params.get("after") {
         Some(clock) => at_clock(day, clock).ok_or("Give after as a time, ?after=09:30")?,
         None if date == today => now_ms,
         None => at_clock(day, "03:00").expect("a clock time"),
@@ -275,8 +276,8 @@ pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, Str
                 None => at_clock(day, by),
             };
             let ms = ms.ok_or("Give back_by as 18:00, or 2026-12-26T18:00")?;
-            if ms <= depart_after_ms {
-                return Err("back_by is after the time to leave".into());
+            if ms <= ready_ms {
+                return Err("back_by is after the time to set out".into());
             }
             if trip_day(ms) > day + MAX_BACK_DAYS {
                 return Err(format!("back_by is at most {MAX_BACK_DAYS} days on"));
@@ -288,7 +289,7 @@ pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, Str
         from,
         to,
         date,
-        depart_after_ms,
+        ready_ms,
         mode,
         party,
         stay,
@@ -353,7 +354,7 @@ pub fn answer(state: &AppState, asked: &Asked, now_ms: i64) -> Result<Plan, Refu
     let query = Query {
         from: asked.from,
         to: asked.to,
-        depart_after_ms: asked.depart_after_ms,
+        ready_ms: asked.ready_ms,
         mode: asked.mode,
     };
     let one_way = |t: Trip| PlanOption {
@@ -388,7 +389,7 @@ pub fn answer(state: &AppState, asked: &Asked, now_ms: i64) -> Result<Plan, Refu
         from: asked.from,
         to: asked.to,
         date: asked.date.clone(),
-        depart_after_ms: asked.depart_after_ms,
+        ready_ms: asked.ready_ms,
         mode: asked.mode,
         party: asked.party.clone(),
         stay: asked.stay,
@@ -432,7 +433,7 @@ mod tests {
     fn reads_a_query() {
         let asked = parse(&params(&[("from", "9"), ("to", "20")]), noon()).unwrap();
         assert_eq!(asked.date, "2026-12-10");
-        assert_eq!(asked.depart_after_ms, noon());
+        assert_eq!(asked.ready_ms, noon());
         assert_eq!((asked.mode, asked.stay), (Mode::Car, None));
         assert_eq!(asked.days(), ["2026-12-10", "2026-12-11"]);
         // Another day: from its start, unless said.
@@ -441,7 +442,7 @@ mod tests {
             noon(),
         )
         .unwrap();
-        assert_eq!(later.depart_after_ms, noon() + 2 * DAY_MS - 9 * HOUR_MS);
+        assert_eq!(later.ready_ms, noon() + 2 * DAY_MS - 9 * HOUR_MS);
         let round = params(&[
             ("from", "9"),
             ("to", "20"),

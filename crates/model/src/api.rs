@@ -548,8 +548,9 @@ pub struct Plan {
     pub to: u32,
     /// The trip day, `2026-12-24`.
     pub date: String,
-    /// The first sailing leaves at this time or later.
-    pub depart_after_ms: i64,
+    /// When the car can be at the first terminal: the first sailing is
+    /// one it can be in line for by then.
+    pub ready_ms: i64,
     pub mode: Mode,
     pub party: Party,
     pub stay: Option<PlanStay>,

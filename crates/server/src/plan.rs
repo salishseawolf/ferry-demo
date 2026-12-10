@@ -9,7 +9,10 @@
 //! drives off and joins the next sailing's line: a sailing can be caught
 //! when the car is there by its departure less the arrive-by lead.
 //!
-//! The search tries, from each sailing leaving after the time asked, the
+//! The first sailing is one the car can be in line for from the time asked
+//! (when it can be at the first terminal), by the same rule.
+//!
+//! The search tries, from each such first sailing, the
 //! first few sailings catchable onward at each change (per route and next
 //! stop): on a network this size that covers every sensible trip without
 //! the bookkeeping of a RAPTOR. The options are the trips no other beats on
@@ -146,13 +149,12 @@ pub struct Inputs<'a> {
     pub fare_cents: &'a dyn Fn(u32, u32, i64) -> Option<u32>,
 }
 
-/// Ways from `from` to `to` on sailings leaving at `depart_after_ms` or
-/// later.
+/// Ways from `from` to `to` for a car at `from` from `ready_ms` on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub from: u32,
     pub to: u32,
-    pub depart_after_ms: i64,
+    pub ready_ms: i64,
     pub mode: Mode,
 }
 
@@ -288,7 +290,8 @@ fn options(inputs: &Inputs, query: &Query) -> Vec<Trip> {
     let mut path: Vec<Taken> = Vec::new();
     let mut visited = vec![query.from];
     for &ride in network.leaving(query.from) {
-        if ride.departs_ms >= query.depart_after_ms {
+        let lead_ms = i64::from((inputs.lead_min)(query.from, ride.departs_ms)) * MINUTE_MS;
+        if ride.departs_ms - lead_ms >= query.ready_ms {
             walk(
                 &network,
                 inputs,
@@ -441,7 +444,7 @@ pub fn round_trips(inputs: &Inputs, query: &Query, stay: Stay) -> Vec<RoundTrip>
             let back_query = Query {
                 from: query.to,
                 to: query.from,
-                depart_after_ms: ashore_ms,
+                ready_ms: ashore_ms,
                 mode: query.mode,
             };
             let backs = options(inputs, &back_query).into_iter();
@@ -450,12 +453,12 @@ pub fn round_trips(inputs: &Inputs, query: &Query, stay: Stay) -> Vec<RoundTrip>
                     let until_ms = ashore_ms + i64::from(min) * MINUTE_MS;
                     backs.into_iter().find(|b| b.arrive_by_ms >= until_ms)
                 }
-                Stay::BackByMs(by_ms) => (backs.filter(|b| b.arrives_ms() <= by_ms))
-                    .filter(|b| b.arrive_by_ms >= ashore_ms)
-                    .max_by(|a, b| {
+                Stay::BackByMs(by_ms) => {
+                    (backs.filter(|b| b.arrives_ms() <= by_ms)).max_by(|a, b| {
                         (a.arrive_by_ms.cmp(&b.arrive_by_ms))
                             .then_with(|| risk(b).total_cmp(&risk(a)))
-                    }),
+                    })
+                }
             }?;
             let miss_chance = (out.miss_chance)
                 .zip(back.miss_chance)
@@ -519,7 +522,7 @@ mod tests {
         let query = Query {
             from,
             to,
-            depart_after_ms: at(after),
+            ready_ms: at(after),
             mode: Mode::Car,
         };
         plan(&inputs, &query)
@@ -560,6 +563,9 @@ mod tests {
             (first.miss_chance, first.fare_cents),
             (Some(0.0), Some(1000))
         );
+        // There at 9:45: too late to be in line for the 10:00.
+        let late = plan_with(&rides, 1, 2, "9:45", &HashMap::new());
+        assert_eq!(late[0].departs_ms(), at("11:00"));
     }
 
     #[test]
@@ -745,7 +751,7 @@ mod tests {
         let query = Query {
             from: 1,
             to: 2,
-            depart_after_ms: at(after),
+            ready_ms: at(after),
             mode: Mode::Car,
         };
         let clock = |ms: i64| format!("{}:{:02}", ms / 3_600_000, ms / MINUTE_MS % 60);
@@ -766,7 +772,7 @@ mod tests {
     fn comes_back_after_staying_at_least_so_long() {
         // In at 8:30, ashore two hours, in line by 10:55 for the 11:15.
         assert_eq!(
-            round_with(&shuttle(8..=15), "8:00", Stay::AtLeastMin(120)),
+            round_with(&shuttle(8..=15), "7:40", Stay::AtLeastMin(120)),
             [
                 "8:00 11:15 145",
                 "9:00 12:15 145",
@@ -780,7 +786,7 @@ mod tests {
     #[test]
     fn stays_as_long_as_there_is_to_be_back_in_time() {
         assert_eq!(
-            round_with(&shuttle(8..=15), "8:00", Stay::BackByMs(at("14:00"))),
+            round_with(&shuttle(8..=15), "7:40", Stay::BackByMs(at("14:00"))),
             [
                 "8:00 13:15 265",
                 "9:00 13:15 205",
@@ -791,7 +797,7 @@ mod tests {
         );
         // From 12:00 on there's no boat back by 13:00.
         assert_eq!(
-            round_with(&shuttle(8..=15), "11:00", Stay::BackByMs(at("13:00"))),
+            round_with(&shuttle(8..=15), "10:40", Stay::BackByMs(at("13:00"))),
             ["11:00 12:15 25"]
         );
     }
@@ -801,7 +807,7 @@ mod tests {
         // The next day's boats leave 24 hours on.
         let mut rides = shuttle(8..=15);
         rides.extend(shuttle(32..=39));
-        let found = round_with(&rides, "8:00", Stay::AtLeastMin(18 * 60));
+        let found = round_with(&rides, "7:40", Stay::AtLeastMin(18 * 60));
         assert_eq!(found[0], "8:00 32:15 1405");
     }
 }

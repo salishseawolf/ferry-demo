@@ -161,8 +161,11 @@ Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
   default), `after` (`09:30` Pacific on that day; now for today, else the
   day's start), `mode=car`, the party as for `/fares`, and for a round trip
   `stay_min` (up to 3 days) or `back_by` (`18:00` on the day, or
-  `2026-12-26T18:00`, up to 3 days on). `after` bounds the first
-  sailing's departure, not when to be in line for it.
+  `2026-12-26T18:00`, up to 3 days on). `after` is when the car can be
+  at the first terminal: the first sailing is one it can be in line for by
+  then, the same rule as a change of boat (decided 2026-12-09; it first
+  bounded the departure, which offered sailings whose "be there" time had
+  passed). The answer echoes it as `ready_ms`.
 - **Answer:** `Plan`, its `options` each a way there, and with a stay a way
   back, with legs, connections, risk, fares and the stay.
 - **Sailings:** the published schedules for the trip day and the next (or,
