@@ -1,9 +1,11 @@
 # Trip planner
 
 Plan ferry trips: see published schedules by date, chain ferry routes into
-multi-hop trips with drives between terminals (for example Kingston to
-Edmonds, drive to Mukilteo, Mukilteo to Clinton), and plan round trips with
-a stay between the two directions.
+multi-hop trips that change boats at a terminal (for example Fauntleroy to
+Vashon to Southworth, or Anacortes through the San Juans), and plan round
+trips with a stay between the two directions. Drives between terminals
+(Kingston to Edmonds, drive to Mukilteo, Mukilteo to Clinton) are cancelled;
+see "Drive-time service".
 
 ## Decisions
 
@@ -11,13 +13,11 @@ a stay between the two directions.
   field so walk-on can be added later.
 - **Passengers:** default to a car with its driver only; a selector adds
   passengers by fare category.
-- **Drive times:** free-flow times from OpenRouteService, fetched once per
-  link and stored, multiplied by our own peak factors per link and time of
-  day so rush hour shows. Chosen 2026-12-09 after the spike found no free
-  traffic-aware service whose terms allow storing timings (see "Drive-time
-  service").
-- **Free APIs only:** the drive-time service must be usable at no cost, and
-  its terms must allow storing results.
+- **No new API keys** (2026-12-09): anything in the plan that needs one is
+  cancelled. That cancels drive links (phase 2), since every drive-time
+  service needs a key. The fares API takes the WSF access code the server
+  already uses, so phase 3 stays.
+- **Free APIs only.**
 - **Search runs on the server** (`/api/v1/plan`).
 - **Published schedules only:** no estimated schedules beyond WSF's
   published range for now.
@@ -62,25 +62,13 @@ Done 2026-12-09:
 - The offline fake WSF answers `validdaterange` (21 days ahead by default,
   `FAKE_WSF_PUBLISHED_DAYS`), and `dev:smoke` checks the day page.
 
-### 2. Drive links
+### 2. Drive links (cancelled)
 
-- A list of drive links: terminal pairs on the same landmass (Edmonds and
-  Mukilteo, Kingston and Bainbridge, Southworth and Bremerton, Clinton and
-  Coupeville, and so on), each with a `mode` (car only for now).
-- A mise task fetches each link's free-flow time and distance from
-  OpenRouteService's driving profile, avoiding ferries, and writes them to a
-  data file in the repo, like the OSM route lines (`tools/routes`). It runs
-  only when links are added or roads change, so the server has no runtime
-  dependency on ORS and no ORS key in the cluster.
-- The ORS key comes from 1Password at run time; requests carry only the
-  tool name.
-- Credit OpenStreetMap and openrouteservice in the app, next to the existing
-  OSM credit.
-- Peak factors per link and time band (for example weekday morning peak,
-  midday, evening peak, night, weekend), set by us in the same data file.
-  A link's drive time is its free-flow time times the factor for the band
-  it's driven in.
-- The server loads the file as reference data, like the network.
+Cancelled 2026-12-09: no new API keys, and every drive-time service needs
+one. The planned openrouteservice fetch tool and the server's drive module
+with peak factors by time band were written and removed uncommitted. A
+keyless way back would be routing ourselves over OpenStreetMap data (for
+example OSRM in a container on a Washington extract).
 
 ### 3. Fares
 
@@ -93,12 +81,11 @@ Done 2026-12-09:
 
 ### 4. Planner core (`crates/server/src/plan.rs`)
 
-- Pure and unit-tested: a RAPTOR-style search over the day's sailings and
-  the drive links, one round per extra ferry.
+- Pure and unit-tested: a RAPTOR-style search over the day's sailings, one
+  round per extra ferry. Changes happen only at a terminal both sailings
+  use.
 - **Transfer rule (car):** a sailing can be caught when arrival at its
   terminal is no later than departure minus the arrive-by lead from advice.
-  Drive time is the link's free-flow time times its peak factor for the
-  time band being driven.
 - **Options:** the best set trading off arrival time, number of ferries,
   total waiting and risk, about five at most.
 - **Risk per connection:** from history, the incoming leg's delay
@@ -126,10 +113,9 @@ Done 2026-12-09:
 
 - Typing two terminals in the search bar ("From → To") switches to
   planning.
-- An options list, each option a compact timeline (ferry, drive, wait) with
+- An options list, each option a compact timeline (ferry, wait, ferry) with
   fare, risk and flags.
-- Choosing one lights its legs on the map with the existing highlighting,
-  plus dashed drive links.
+- Choosing one lights its legs on the map with the existing highlighting.
 - Phones: options in the bottom sheet.
 
 ### Testing
@@ -137,18 +123,19 @@ Done 2026-12-09:
 - Unit tests for search, transfer rule, risk and round-trip pairing on
   hand-built timetables.
 - Extend the offline harness (`tools/dev/offline/fake_wsf.py`) with
-  far-ahead schedules, fares and a fake drive service.
+  far-ahead schedules and fares.
 - API tests first, then one browser pass per phase.
 
 ## Order
 
-0, 1, 2, 3, 4, 5, 6, 7. Phases 1 to 3 gather the schedules, drive times
-and fares that phase 4's search needs.
+0, 1, 3, 4, 5, 6, 7 (2 cancelled). Phases 1 and 3 gather the schedules and
+fares that phase 4's search needs.
 
 ## Drive-time service
 
-Status: spike done 2026-12-09. Decision: option 2 below, OpenRouteService
-free-flow times stored once per link, times our own peak factors.
+Status: spike done 2026-12-09. First decision: option 2 below,
+OpenRouteService free-flow times stored once per link, times our own peak
+factors. Then cancelled the same day: every service below needs an API key.
 
 What the spike had to answer for each candidate:
 
