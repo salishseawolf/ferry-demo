@@ -156,6 +156,9 @@ pub struct Query {
     pub to: u32,
     pub ready_ms: i64,
     pub mode: Mode,
+    /// Terminals to pass on the way, in order: aboard or changing boats
+    /// there.
+    pub through: Vec<u32>,
 }
 
 /// One way to go.
@@ -303,6 +306,7 @@ fn options(inputs: &Inputs, query: &Query) -> Vec<Trip> {
             );
         }
     }
+    found.retain(|p| passes(p, &query.through));
     let trips: Vec<Trip> = found.iter().map(|p| trip(&network, inputs, p)).collect();
     let mut best: Vec<Trip> = Vec::new();
     for (i, t) in trips.iter().enumerate() {
@@ -314,6 +318,22 @@ fn options(inputs: &Inputs, query: &Query) -> Vec<Trip> {
     }
     best.sort_by_key(|t| (t.departs_ms(), t.arrives_ms(), t.legs.len()));
     best
+}
+
+/// Whether `path` reaches each of `through` in turn: where a boat is
+/// boarded, and every stop it makes up to where the car drives off.
+fn passes(path: &[Taken], through: &[u32]) -> bool {
+    let mut left = through.iter().peekable();
+    for &(ride, alight) in path {
+        let reached =
+            std::iter::once(ride.from).chain(ride.stops[..=alight].iter().map(|s| s.terminal));
+        for terminal in reached {
+            if left.peek() == Some(&&terminal) {
+                left.next();
+            }
+        }
+    }
+    left.peek().is_none()
 }
 
 /// Follows `ride` to each of its stops not yet passed: a trip where it's
@@ -418,56 +438,114 @@ pub enum Stay {
     BackByMs(i64),
 }
 
-/// There and back again.
+/// A terminal to call at on the way, and how long to stay (minutes); 0
+/// to pass through it, aboard or changing boats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Visit {
+    pub terminal: u32,
+    pub stay_min: u32,
+}
+
+/// A way to go by way of the stops asked for, and maybe back.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RoundTrip {
-    pub out: Trip,
-    pub back: Trip,
-    /// From driving off at the far end to being in line to come back.
-    pub stay_ms: i64,
-    /// The chance of missing a connection either way.
+pub struct Journey {
+    /// The way there: a trip to each stop stayed at in turn, then to the
+    /// end.
+    pub there: Vec<Trip>,
+    /// The time at each stop stayed at, from driving off to being in line
+    /// to go on.
+    pub stop_stays_ms: Vec<i64>,
+    /// The way back, with a stay at the end.
+    pub back: Option<Trip>,
+    pub stay_ms: Option<i64>,
+    /// The chance of missing any connection on the way.
     pub miss_chance: Option<f64>,
-    /// Both ways' fares: WSF's round-trip fare is the two one-way fares.
+    /// Every leg's fare: WSF's round-trip fare is the two one-way fares.
     pub fare_cents: Option<u32>,
 }
 
-/// Round trips for `query` (its `to` and back to its `from`), one for
-/// each way there `plan` offers that has a way back: the first back after
-/// staying at least so long, or the last back by the time given. A stay
-/// lasts until the car must be in line to come back. `inputs` has the
-/// sailings of every day the trip may span.
-pub fn round_trips(inputs: &Inputs, query: &Query, stay: Stay) -> Vec<RoundTrip> {
+/// Ways from `query.from` to `query.to` by way of `stops`, and with `back`,
+/// home again (straight, not through the stops): one for each way to the
+/// first stop stayed at (or the end) that `plan` offers and that goes on
+/// all the way. From a stop, it goes on once the stay is up, by the way
+/// that arrives first. Coming back, it's the first way after staying at
+/// least so long, or the last way back by the time given. A stay lasts
+/// until the car must be in line to go on. `inputs` has the sailings of
+/// every day the journey may span.
+pub fn journeys(
+    inputs: &Inputs,
+    query: &Query,
+    stops: &[Visit],
+    back: Option<Stay>,
+) -> Vec<Journey> {
+    // Each part of the way there: where it ends, what it passes on the
+    // way, and the stay there.
+    let mut parts: Vec<(u32, Vec<u32>, u32)> = Vec::new();
+    let mut through = Vec::new();
+    for stop in stops {
+        if stop.stay_min == 0 {
+            through.push(stop.terminal);
+        } else {
+            parts.push((stop.terminal, std::mem::take(&mut through), stop.stay_min));
+        }
+    }
+    parts.push((query.to, through, 0));
+    let part_query = |i: usize, ready_ms: i64| Query {
+        from: if i == 0 { query.from } else { parts[i - 1].0 },
+        to: parts[i].0,
+        ready_ms,
+        mode: query.mode,
+        through: parts[i].1.clone(),
+    };
     let risk = |t: &Trip| t.miss_chance.unwrap_or(f64::INFINITY);
-    (plan(inputs, query).into_iter())
-        .filter_map(|out| {
-            let ashore_ms = out.arrives_ms();
-            let back_query = Query {
-                from: query.to,
-                to: query.from,
-                ready_ms: ashore_ms,
-                mode: query.mode,
+    (plan(inputs, &part_query(0, query.ready_ms)).into_iter())
+        .filter_map(|first| {
+            let mut there = vec![first];
+            let mut stop_stays_ms = Vec::new();
+            for i in 1..parts.len() {
+                let arrived_ms = there[i - 1].arrives_ms();
+                let ready_ms = arrived_ms + i64::from(parts[i - 1].2) * MINUTE_MS;
+                let next = (options(inputs, &part_query(i, ready_ms)).into_iter())
+                    .min_by_key(|t| (t.arrives_ms(), t.legs.len(), t.departs_ms()))?;
+                stop_stays_ms.push(next.arrive_by_ms - arrived_ms);
+                there.push(next);
+            }
+            let ashore_ms = there[there.len() - 1].arrives_ms();
+            let back = match back {
+                None => None,
+                Some(stay) => {
+                    let back_query = Query {
+                        from: query.to,
+                        to: query.from,
+                        ready_ms: ashore_ms,
+                        mode: query.mode,
+                        through: Vec::new(),
+                    };
+                    let mut backs = options(inputs, &back_query).into_iter();
+                    Some(match stay {
+                        Stay::AtLeastMin(min) => {
+                            let until_ms = ashore_ms + i64::from(min) * MINUTE_MS;
+                            backs.find(|b| b.arrive_by_ms >= until_ms)
+                        }
+                        Stay::BackByMs(by_ms) => (backs.filter(|b| b.arrives_ms() <= by_ms))
+                            .max_by(|a, b| {
+                                (a.arrive_by_ms.cmp(&b.arrive_by_ms))
+                                    .then_with(|| risk(b).total_cmp(&risk(a)))
+                            }),
+                    }?)
+                }
             };
-            let backs = options(inputs, &back_query).into_iter();
-            let back = match stay {
-                Stay::AtLeastMin(min) => {
-                    let until_ms = ashore_ms + i64::from(min) * MINUTE_MS;
-                    backs.into_iter().find(|b| b.arrive_by_ms >= until_ms)
-                }
-                Stay::BackByMs(by_ms) => {
-                    (backs.filter(|b| b.arrives_ms() <= by_ms)).max_by(|a, b| {
-                        (a.arrive_by_ms.cmp(&b.arrive_by_ms))
-                            .then_with(|| risk(b).total_cmp(&risk(a)))
-                    })
-                }
-            }?;
-            let miss_chance = (out.miss_chance)
-                .zip(back.miss_chance)
-                .map(|(a, b)| 1.0 - (1.0 - a) * (1.0 - b));
-            Some(RoundTrip {
-                stay_ms: back.arrive_by_ms - ashore_ms,
+            let all = || there.iter().chain(&back);
+            let miss_chance = (all())
+                .map(|t| t.miss_chance.map(|p| 1.0 - p))
+                .product::<Option<f64>>()
+                .map(|made| 1.0 - made);
+            Some(Journey {
+                stay_ms: back.as_ref().map(|b| b.arrive_by_ms - ashore_ms),
+                fare_cents: all().map(|t| t.fare_cents).sum(),
                 miss_chance,
-                fare_cents: out.fare_cents.zip(back.fare_cents).map(|(a, b)| a + b),
-                out,
+                stop_stays_ms,
+                there,
                 back,
             })
         })
@@ -524,6 +602,7 @@ mod tests {
             to,
             ready_ms: at(after),
             mode: Mode::Car,
+            through: Vec::new(),
         };
         plan(&inputs, &query)
     }
@@ -753,19 +832,89 @@ mod tests {
             to: 2,
             ready_ms: at(after),
             mode: Mode::Car,
+            through: Vec::new(),
         };
         let clock = |ms: i64| format!("{}:{:02}", ms / 3_600_000, ms / MINUTE_MS % 60);
-        let found = round_trips(&inputs, &query, stay);
+        let found = journeys(&inputs, &query, &[], Some(stay));
         for r in &found {
             assert_eq!(r.fare_cents, Some(2000));
             assert_eq!(r.miss_chance, Some(0.0));
         }
         (found.iter())
             .map(|r| {
-                let (out, back) = (r.out.departs_ms(), r.back.departs_ms());
-                format!("{} {} {}", clock(out), clock(back), r.stay_ms / MINUTE_MS)
+                let back = r.back.as_ref().unwrap();
+                let (out, back) = (r.there[0].departs_ms(), back.departs_ms());
+                format!(
+                    "{} {} {}",
+                    clock(out),
+                    clock(back),
+                    r.stay_ms.unwrap() / MINUTE_MS
+                )
             })
             .collect()
+    }
+
+    /// Journeys from 1 to 3 by way of `stops`, each as its parts'
+    /// departures and its stays (min).
+    fn journey_with(rides: &[Ride], stops: &[Visit]) -> Vec<String> {
+        let inputs = Inputs {
+            rides,
+            lead_min: &|_, _| 20,
+            lateness: &|_| Lateness::default(),
+            fare_cents: &|_, _, _| Some(1000),
+        };
+        let query = Query {
+            from: 1,
+            to: 3,
+            ready_ms: at("7:40"),
+            mode: Mode::Car,
+            through: Vec::new(),
+        };
+        let clock = |ms: i64| format!("{}:{:02}", ms / 3_600_000, ms / MINUTE_MS % 60);
+        (journeys(&inputs, &query, stops, None).iter())
+            .map(|j| {
+                let parts: Vec<String> = j.there.iter().map(|t| clock(t.departs_ms())).collect();
+                let stays: Vec<String> = (j.stop_stays_ms.iter())
+                    .map(|ms| (ms / MINUTE_MS).to_string())
+                    .collect();
+                format!("{} stays {}", parts.join(" "), stays.join(" "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stays_at_a_stop_on_the_way() {
+        let rides: Vec<Ride> = (8..=14)
+            .flat_map(|h| {
+                [
+                    ride("a", 1, &format!("{h}:00"), &[(2, &format!("{h}:30"))]),
+                    ride("b", 2, &format!("{h}:00"), &[(3, &format!("{h}:30"))]),
+                ]
+            })
+            .collect();
+        // In at 8:30, an hour at 2, in line by 9:40 for the 10:00.
+        let stay = Visit {
+            terminal: 2,
+            stay_min: 60,
+        };
+        let found = journey_with(&rides, &[stay]);
+        assert_eq!(found[0], "8:00 10:00 stays 70");
+        assert_eq!(found.len(), 5);
+    }
+
+    #[test]
+    fn passes_through_a_stop_aboard() {
+        let rides = [
+            ride("a", 1, "8:00", &[(2, "8:30"), (3, "9:00")]),
+            ride("b", 1, "8:10", &[(3, "8:40")]),
+        ];
+        // Straight there is quicker; by way of 2, it's the boat that calls.
+        assert_eq!(journey_with(&rides, &[]), ["8:10 stays "]);
+        let through = Visit {
+            terminal: 2,
+            stay_min: 0,
+        };
+        assert_eq!(journey_with(&rides, &[through]), ["8:00 stays "]);
     }
 
     #[test]

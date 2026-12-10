@@ -11,14 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use ferry_model::api::{Mode, Party, Plan, PlanOption, PlanStay, ScheduleDay};
+use ferry_model::api::{Mode, Party, Plan, PlanOption, PlanStay, PlanStop, ScheduleDay};
 use sqlx::PgPool;
 
 use crate::advice::{self, guidance_lead_min};
 use crate::calendar::{self, DAY_MS, HOUR_MS, date_of, day_of, pacific_day, pacific_minute};
 use crate::fares;
 use crate::http::AppState;
-use crate::plan::{self, Inputs, Lateness, Query, Ride, Stay, Trip};
+use crate::plan::{self, Inputs, Lateness, Query, Ride, Stay, Visit};
 
 /// How far back the history goes for lateness, and for crossing times.
 const LATENESS_DAYS: i32 = 56;
@@ -29,6 +29,8 @@ const HISTORY_RETRY: Duration = Duration::from_secs(300);
 /// The longest stay asked for (min), and how far ahead a "back by" may be
 /// (trip days after the first).
 pub const MAX_STAY_MIN: u32 = 3 * 24 * 60;
+/// The most stops on the way.
+pub const MAX_STOPS: usize = 4;
 const MAX_BACK_DAYS: i64 = 3;
 /// WSF's trip day starts at 3 AM: a clock time before is the next
 /// calendar day's.
@@ -159,6 +161,7 @@ pub struct Asked {
     pub ready_ms: i64,
     pub mode: Mode,
     pub party: Party,
+    pub stops: Vec<PlanStop>,
     pub stay: Option<PlanStay>,
 }
 
@@ -171,9 +174,13 @@ impl Asked {
             Some(PlanStay::AtLeast { min }) => format!("&stay_min={min}"),
             Some(PlanStay::BackBy { ms }) => format!("&back_by={ms}"),
         };
+        let via: Vec<String> = (self.stops.iter())
+            .map(|s| format!("{}:{}", s.terminal, s.stay_min))
+            .collect();
         format!(
-            "plan?from={}&to={}&after={}&mode={:?}&vehicle={:?}&senior={}&a={}&s={}&y={}{stay}",
+            "plan?from={}&via={}&to={}&after={}&mode={:?}&vehicle={:?}&senior={}&a={}&s={}&y={}{stay}",
             self.from,
+            via.join(","),
             self.to,
             self.ready_ms,
             self.mode,
@@ -185,15 +192,16 @@ impl Asked {
         )
     }
 
-    /// The trip days whose sailings a trip may take.
+    /// The trip days whose sailings a trip may take: those its stays may
+    /// reach, and a day more for the going.
     fn days(&self) -> Vec<String> {
         let first = day_of(&self.date).expect("checked");
+        let stays: i64 = self.stops.iter().map(|s| i64::from(s.stay_min)).sum();
+        let reach = |min: i64| first + (min + MINUTES_A_DAY - 1) / MINUTES_A_DAY + 1;
         let last = match self.stay {
-            None => first + 1,
-            Some(PlanStay::AtLeast { min }) => {
-                first + (i64::from(min) + MINUTES_A_DAY - 1) / MINUTES_A_DAY + 1
-            }
-            Some(PlanStay::BackBy { ms }) => trip_day(ms),
+            None => reach(stays),
+            Some(PlanStay::AtLeast { min }) => reach(stays + i64::from(min)),
+            Some(PlanStay::BackBy { ms }) => trip_day(ms).max(reach(stays)),
         };
         (first..=last).map(date_of).collect()
     }
@@ -233,7 +241,9 @@ fn at_clock(day: i64, clock: &str) -> Option<i64> {
 /// `date` (a trip day, today's by default), `after` (`09:30`, Pacific, on
 /// that day: now by default for today, else the day's start; when the car
 /// can be at the first terminal), `mode`
-/// (`car`), the party (`fares::parse_party`), and for a round trip
+/// (`car`), the party (`fares::parse_party`), stops on the way (`via`, each
+/// a terminal and the minutes to stay, 0 or none to pass through:
+/// `22:60,20`), and for a round trip
 /// `stay_min` (minutes) or `back_by` (`18:00` on the day, or
 /// `2026-12-26T18:00`).
 pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, String> {
@@ -251,7 +261,8 @@ pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, Str
     };
     let ready_ms = match params.get("after") {
         Some(clock) => at_clock(day, clock).ok_or("Give after as a time, ?after=09:30")?,
-        None if date == today => now_ms,
+        // To the minute, so a minute's asking is answered once (memoized).
+        None if date == today => now_ms - now_ms.rem_euclid(60_000),
         None => at_clock(day, "03:00").expect("a clock time"),
     };
     let mode = match params.get("mode").map(String::as_str) {
@@ -259,6 +270,17 @@ pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, Str
         Some(_) => return Err("mode is car (walking on is to come)".into()),
     };
     let party = fares::parse_party(params)?;
+    let stops = match params.get("via").filter(|v| !v.is_empty()) {
+        None => Vec::new(),
+        Some(via) => parse_stops(via)?,
+    };
+    let ends = std::iter::once(from)
+        .chain(stops.iter().map(|s| s.terminal))
+        .chain([to]);
+    let ends: Vec<u32> = ends.collect();
+    if ends.windows(2).any(|w| w[0] == w[1]) {
+        return Err("Each stop is a different terminal from the one before".into());
+    }
     let stay = match (params.get("stay_min"), params.get("back_by")) {
         (None, None) => None,
         (Some(_), Some(_)) => return Err("Give stay_min or back_by, not both".into()),
@@ -292,8 +314,31 @@ pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, Str
         ready_ms,
         mode,
         party,
+        stops,
         stay,
     })
+}
+
+/// Stops given as `22:60,20`: each terminal, and the minutes to stay.
+fn parse_stops(via: &str) -> Result<Vec<PlanStop>, String> {
+    let bad = || {
+        format!("Give via as terminals with minutes to stay, as via=22:60,20 (at most {MAX_STOPS})")
+    };
+    let stops: Vec<PlanStop> = (via.split(','))
+        .map(|stop| {
+            let (terminal, stay) = stop.split_once(':').unwrap_or((stop, "0"));
+            let stay_min = stay.parse().ok().filter(|m| *m <= MAX_STAY_MIN);
+            Some(PlanStop {
+                terminal: terminal.parse().ok()?,
+                stay_min: stay_min?,
+            })
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(bad)?;
+    if stops.len() > MAX_STOPS {
+        return Err(bad());
+    }
+    Ok(stops)
 }
 
 /// Why a plan can't be had.
@@ -356,42 +401,38 @@ pub fn answer(state: &AppState, asked: &Asked, now_ms: i64) -> Result<Plan, Refu
         to: asked.to,
         ready_ms: asked.ready_ms,
         mode: asked.mode,
+        through: Vec::new(),
     };
-    let one_way = |t: Trip| PlanOption {
-        out: t.to_api(),
-        back: None,
-        stay_ms: None,
-        miss_chance: t.miss_chance,
-        fare_cents: t.fare_cents,
-    };
-    let options = match asked.stay {
-        None => plan::plan(&inputs, &query)
-            .into_iter()
-            .map(one_way)
-            .collect(),
-        Some(stay) => {
-            let stay = match stay {
-                PlanStay::AtLeast { min } => Stay::AtLeastMin(min),
-                PlanStay::BackBy { ms } => Stay::BackByMs(ms),
-            };
-            (plan::round_trips(&inputs, &query, stay).into_iter())
-                .map(|r| PlanOption {
-                    out: r.out.to_api(),
-                    back: Some(r.back.to_api()),
-                    stay_ms: Some(r.stay_ms),
-                    miss_chance: r.miss_chance,
-                    fare_cents: r.fare_cents,
-                })
-                .collect()
-        }
-    };
+    let stops: Vec<Visit> = (asked.stops.iter())
+        .map(|s| Visit {
+            terminal: s.terminal,
+            stay_min: s.stay_min,
+        })
+        .collect();
+    let back = asked.stay.map(|stay| match stay {
+        PlanStay::AtLeast { min } => Stay::AtLeastMin(min),
+        PlanStay::BackBy { ms } => Stay::BackByMs(ms),
+    });
+    let options = (plan::journeys(&inputs, &query, &stops, back).into_iter())
+        .map(|j| PlanOption {
+            there: j.there.iter().map(|t| t.to_api()).collect(),
+            stop_stays_ms: j.stop_stays_ms,
+            back: j.back.map(|t| t.to_api()),
+            stay_ms: j.stay_ms,
+            miss_chance: j.miss_chance,
+            fare_cents: j.fare_cents,
+        })
+        .collect();
     Ok(Plan {
         from: asked.from,
         to: asked.to,
         date: asked.date.clone(),
+        today,
+        published_thru: state.published_thru(),
         ready_ms: asked.ready_ms,
         mode: asked.mode,
         party: asked.party.clone(),
+        stops: asked.stops.clone(),
         stay: asked.stay,
         options,
     })
@@ -434,6 +475,8 @@ mod tests {
         let asked = parse(&params(&[("from", "9"), ("to", "20")]), noon()).unwrap();
         assert_eq!(asked.date, "2026-12-10");
         assert_eq!(asked.ready_ms, noon());
+        let in_a_bit = parse(&params(&[("from", "9"), ("to", "20")]), noon() + 59_999);
+        assert_eq!(in_a_bit.unwrap().key(), asked.key());
         assert_eq!((asked.mode, asked.stay), (Mode::Car, None));
         assert_eq!(asked.days(), ["2026-12-10", "2026-12-11"]);
         // Another day: from its start, unless said.
@@ -460,6 +503,13 @@ mod tests {
         let by = noon() + DAY_MS + 6 * HOUR_MS;
         assert_eq!(back.stay, Some(PlanStay::BackBy { ms: by }));
         assert_eq!(back.days(), ["2026-12-10", "2026-12-11"]);
+        let via = params(&[("from", "9"), ("to", "20"), ("via", "22:90,21")]);
+        let via = parse(&via, noon()).unwrap();
+        let stop = |terminal, stay_min| PlanStop { terminal, stay_min };
+        assert_eq!(via.stops, [stop(22, 90), stop(21, 0)]);
+        // An hour and a half's stay may run into the next day: and one more.
+        assert_eq!(via.days(), ["2026-12-10", "2026-12-11", "2026-12-12"]);
+        assert_ne!(via.key(), asked.key());
         // Asked alike, keyed alike.
         let again = parse(
             &params(&[("to", "20"), ("from", "9"), ("vehicle", "car")]),
@@ -482,6 +532,10 @@ mod tests {
             ],
             &[("from", "9"), ("to", "20"), ("back_by", "11:00")],
             &[("from", "9"), ("to", "20"), ("back_by", "2026-12-20T18:00")],
+            &[("from", "9"), ("to", "20"), ("via", "22:x")],
+            &[("from", "9"), ("to", "20"), ("via", "20")],
+            &[("from", "9"), ("to", "20"), ("via", "22,22")],
+            &[("from", "9"), ("to", "20"), ("via", "1,2,3,4,5")],
         ] {
             assert!(parse(&params(bad), noon()).is_err(), "{bad:?}");
         }

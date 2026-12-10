@@ -45,10 +45,11 @@ use crate::scene::{HOVER_CELL_COLOR, Scene, Segment};
 use crate::terminals::{Terminals, bulletins_from, sailings_from};
 use crate::terrain::MapView;
 use crate::tiles::TerrainLoader;
+use crate::trip::{self, TripForm};
 use crate::view::{LAYER_CELLS, LAYER_FERRIES, STYLE_CARTOGRAPHIC, STYLE_HYPSOMETRIC};
 use ferry_model::api::{
-    AdviceCheck, LiveNotices, LiveSailings, LiveVessels, Network, RouteSailings, RouteSchedule,
-    Vessels,
+    AdviceCheck, LiveNotices, LiveSailings, LiveVessels, Network, Plan, RouteSailings,
+    RouteSchedule, Vessels,
 };
 use glam::DVec3;
 
@@ -275,6 +276,16 @@ struct App {
     /// showing it.
     day_schedules: Fetches<RouteSchedule>,
     day: Option<DayView>,
+    /// A trip's choices, which of its ways to go is chosen (lit on the
+    /// map), and the plans fetched, by address.
+    trip_form: TripForm,
+    trip_chosen: usize,
+    plans: Fetches<Plan>,
+    /// Whether the finder is planning a trip rather than searching.
+    planning: bool,
+    /// The plan (by address) the map last flew to the way to go of: one
+    /// arriving for other choices is flown to once.
+    trip_flown: Option<String>,
     /// How arrival advice has held (the debug panel).
     advice_check: Fetches<AdviceCheck>,
     /// The fleet's last report, and a line on how current it is.
@@ -585,12 +596,25 @@ impl App {
             self.docs.receive(),
             self.older_sailings.receive("older sailings"),
             self.day_schedules.receive("day's schedule"),
+            self.plans.receive("trip plan"),
         ];
         if self.advice_check.receive("advice check") && self.perf.visible {
             self.update_perf_panel();
         }
         if fresh.contains(&true) {
             self.finder_stale = true;
+        }
+        // A trip's plan, newly here: fly to its way to go.
+        if self.planning
+            && let Some(url) = self.trip_form.url()
+            && self.plans.get(&url).is_some()
+            && self.trip_flown.as_ref() != Some(&url)
+        {
+            self.trip_flown = Some(url);
+            let lit = self.highlight_target(Target::Trip);
+            let points = self.points_around(&lit, js_sys::Date::now());
+            self.fly_to(&points);
+            self.redraw = true;
         }
     }
 
@@ -654,6 +678,17 @@ impl App {
     /// name in the search field, the best matches with it first, and its
     /// details open (half a phone's screen; the keyboard stays down).
     fn find(&mut self, target: Target) {
+        // Planning, a terminal picked fills where from or where to while
+        // they're open; anything else goes back to searching.
+        if self.planning {
+            if let Target::Terminal(id) = target
+                && self.trip_form.pick(id)
+            {
+                self.trip_changed();
+                return;
+            }
+            self.set_planning(false);
+        }
         let all = finder::entries(&self.fleet, &self.terminals, &self.service_routes);
         let Some(entry) = all.iter().find(|e| e.target == target).cloned() else {
             return;
@@ -702,6 +737,8 @@ impl App {
     /// A new selection: shows its details and flies to it.
     fn selection_changed(&mut self) {
         self.redraw = true;
+        self.trip_chosen = 0;
+        self.trip_flown = None;
         self.show_selection_info();
         let Some(target) = self.finder.entry().map(|e| e.target) else {
             return;
@@ -732,6 +769,11 @@ impl App {
                 let url = format!("api/v1/loads?vessel={id}");
                 self.docs.vessel_loads.want(&id.to_string(), url);
             }
+            Target::Trip => {
+                if let Some(url) = self.trip_form.url() {
+                    self.plans.want(&url, url.clone());
+                }
+            }
         }
         self.want_older(target);
         self.want_day(target);
@@ -745,7 +787,30 @@ impl App {
             clock: &clock,
             date_clock: &date_clock,
         };
-        let info = scope.info(target);
+        let mut info = scope.info(target);
+        if target == Target::Trip {
+            let name = |id: u32| self.terminal_name(id);
+            let plan = match self.trip_form.url() {
+                Some(url) => self.plans.loaded(&url),
+                None => finder::Loaded::Missing,
+            };
+            let mut terminals: Vec<(u32, String)> = (self.terminals.list.iter())
+                .map(|t| (t.id, t.name.clone()))
+                .collect();
+            terminals.sort_by(|a, b| a.1.cmp(&b.1));
+            // "Dec 10, 3:50 PM" up to its time.
+            let day = |ms: f64| {
+                let when = date_clock(ms);
+                when.split(", ").next().unwrap_or_default().to_string()
+            };
+            let words = trip::Words {
+                name: &name,
+                clock: &clock,
+                day: &day,
+            };
+            let chosen = self.trip_chosen;
+            info.plan = Some(trip::view(&self.trip_form, terminals, chosen, plan, &words));
+        }
         let older = self.older.as_ref().map(|view| {
             let (pages, loading) = self.older_pages(view);
             scope.older_page(view.title.clone(), &pages, loading)
@@ -883,6 +948,75 @@ impl App {
             pages: 1,
         });
         self.show_selection_info();
+    }
+
+    fn terminal_name(&self, id: u32) -> String {
+        let t = self.terminals.list.iter().find(|t| t.id == id);
+        t.map_or_else(|| format!("Terminal {id}"), |t| t.name.clone())
+    }
+
+    /// The plan fetched for the trip as its choices stand.
+    fn trip_plan(&self) -> Option<&Plan> {
+        self.plans.get(&self.trip_form.url()?)
+    }
+
+    /// Switches the finder between searching by name and planning a trip
+    /// (the Search and Plan buttons): planning, the trip is its one match,
+    /// its details open; searching, the matches for what's typed.
+    fn set_planning(&mut self, planning: bool) {
+        self.planning = planning;
+        self.finder.set_planning(planning);
+        self.older = None;
+        self.day = None;
+        if planning {
+            self.show_trip();
+            self.selection_changed();
+            self.finder.set_open(true);
+            self.finder.set_sheet(Sheet::Half);
+        } else {
+            self.search();
+        }
+        self.redraw = true;
+    }
+
+    /// Lists the trip being planned, under its title, its details open.
+    fn show_trip(&mut self) {
+        let name = |id: u32| self.terminal_name(id);
+        let entry = finder::Entry {
+            target: Target::Trip,
+            name: self.trip_form.title(&name),
+            kind: "Trip",
+        };
+        self.finder.show(vec![entry]);
+    }
+
+    /// One of a trip's choices changed in its details (`data-plan`), or a
+    /// button there was pressed (`data-plan-action`).
+    fn trip_field(&mut self, name: &str, value: &str) {
+        if self.trip_form.set(name, value) {
+            self.trip_changed();
+        }
+    }
+
+    /// The trip's choices changed: its title and details anew.
+    fn trip_changed(&mut self) {
+        self.trip_chosen = 0;
+        self.redraw = true;
+        self.show_trip();
+        self.show_selection_info();
+    }
+
+    /// A way to go chosen in a trip's details: lit on the map, and flown
+    /// to.
+    fn choose_trip(&mut self, i: usize) {
+        self.trip_chosen = i;
+        self.redraw = true;
+        self.show_selection_info();
+        if let Some(target) = self.finder.entry().map(|e| e.target) {
+            let lit = self.highlight_target(target);
+            let points = self.points_around(&lit, js_sys::Date::now());
+            self.fly_to(&points);
+        }
     }
 
     /// Back from the page over the details to them.

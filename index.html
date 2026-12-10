@@ -145,6 +145,12 @@
       }
       #finder .bar { display: flex; gap: 8px; }
       #finder .field { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; }
+      /* Searching, or planning a trip (the route button, pressed while
+         planning): planning, a heading takes the search's place. */
+      #finder .plan-head { display: none; font: 700 12.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; }
+      #finder.planning .plan-head { display: flex; }
+      #finder.planning label.field { display: none; }
+      .round[aria-pressed="true"], .round[aria-pressed="true"]:hover { color: var(--paper); background: var(--ink); }
       #finder .field:focus-within { border-color: var(--mark); box-shadow: 3px 3px 0 rgba(176, 20, 106, 0.3); }
       #finder-input {
         flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: none; background: transparent;
@@ -195,6 +201,48 @@
       .day-pick input { padding: 4px 6px; border: 1px solid var(--rule); border-radius: 3px; background: var(--paper); font: 600 12px/1.2 var(--mono); color: var(--ink); }
       .day-pick input:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
       #finder-page-body .day-pick { margin: 0 0 10px; }
+      /* A trip: its choices, two to a row, then its ways to go as cards,
+         the one lit on the map marked. */
+      #finder-list .plan-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; margin-bottom: 10px; }
+      #finder-list .plan-form label { display: flex; flex-direction: column; gap: 3px; min-width: 0; font: 600 10.5px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+      #finder-list .plan-form :is(input, select) { min-width: 0; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 3px; background: var(--paper); font: 600 12px/1.2 var(--mono); letter-spacing: 0; text-transform: none; color: var(--ink); }
+      #finder-list .plan-form input[type="checkbox"] { align-self: flex-start; width: 18px; height: 18px; accent-color: var(--mark); }
+      #finder-list .plan-form :is(input, select):focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
+      #finder-list .plan-route { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+      #finder-list .plan-route label { display: flex; flex-direction: column; gap: 3px; min-width: 0; font: 600 10.5px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+      #finder-list .plan-route .end { position: relative; }
+      #finder-list .plan-route .stop { display: flex; align-items: flex-end; gap: 6px; padding-left: 10px; border-left: 2px solid var(--rule); }
+      #finder-list .plan-route .stop .end { flex: 1; }
+      #finder-list .plan-route .stop .stay { flex: none; width: 34%; }
+      #finder-list .plan-route select { min-width: 0; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 3px; background: var(--paper); font: 600 12px/1.2 var(--sans); letter-spacing: 0; text-transform: none; color: var(--ink); }
+      #finder-list .plan-route button { border: 1px solid var(--rule); border-radius: 3px; background: var(--paper); cursor: pointer; color: var(--ink); }
+      #finder-list .plan-route button:hover { background: var(--tint); }
+      #finder-list .plan-route button:focus-visible, #finder-list .plan-route select:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
+      #finder-list .plan-route .swap { position: absolute; right: 0; top: -4px; padding: 0 6px; font-size: 13px; line-height: 18px; }
+      #finder-list .plan-route .remove { flex: none; width: 28px; height: 26px; font-size: 15px; line-height: 1; }
+      #finder-list .plan-route .add { align-self: flex-start; padding: 3px 8px; font: 600 11.5px/1.3 var(--sans); }
+      #finder-list .plan-option .steps .stop { margin: 6px 0; font: 600 10.5px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--mark); }
+      #finder-list .plan-party { margin: -2px 0 10px; }
+      #finder-list .plan-party summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+      #finder-list .plan-party summary:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
+      #finder-list .plan-party .plan-form { margin: 8px 0 0; }
+      #finder-list .plan-status { margin: 6px 0; color: var(--muted); font-size: 12px; }
+      #finder-list .plan-options { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+      #finder-list .plan-option { padding: 8px; border: 1px solid var(--rule); background: var(--paper); cursor: pointer; }
+      #finder-list .plan-option:hover { background: var(--tint); }
+      #finder-list .plan-option.chosen { border-color: var(--mark); box-shadow: inset 3px 0 0 var(--mark); }
+      #finder-list .plan-option:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
+      #finder-list .plan-option .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; }
+      #finder-list .plan-option .when { font: 600 13px/1.3 var(--mono); }
+      #finder-list .plan-option .summary { color: var(--muted); font-size: 11.5px; }
+      #finder-list .plan-option .risk { margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+      #finder-list .plan-option .risk.risky { color: var(--mark); font-weight: 600; }
+      #finder-list .plan-option .steps { list-style: none; margin: 6px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--rule); }
+      #finder-list .plan-option .steps li { margin: 3px 0; font-size: 12px; line-height: 1.35; }
+      #finder-list .plan-option .steps .start { font-weight: 600; }
+      #finder-list .plan-option .steps .change { color: var(--muted); }
+      #finder-list .plan-option .steps .detail { font-size: 11px; color: var(--muted); }
+      #finder-list .plan-option .stay { margin: 6px 0 0; font: 600 10.5px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
       #finder-page-more:hover, .older-link:hover { border-color: var(--ink); }
       .handle { display: none; }
       #finder-list {
@@ -527,9 +575,13 @@
       <div class="bar">
         <label class="field paper">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5 5" /></svg>
-          <input id="finder-input" type="search" placeholder="Find a ferry, terminal or route" autocomplete="off" spellcheck="false"
+          <input id="finder-input" type="search" placeholder="Ferry, terminal or route" autocomplete="off" spellcheck="false"
             role="combobox" aria-label="Find a ferry, terminal or route" aria-controls="finder-list" aria-expanded="false" aria-autocomplete="list" />
         </label>
+        <div class="plan-head field paper">Plan a trip</div>
+        <button type="button" id="mode-plan" class="round paper" aria-pressed="false" aria-label="Plan a trip" title="Plan a trip">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M8.5 18h5a3.5 3.5 0 0 0 0-7h-3a3.5 3.5 0 0 1 0-7h5" /></svg>
+        </button>
         <button type="button" id="settings-toggle" class="round paper" aria-expanded="false" aria-controls="settings" aria-label="Map settings and key" title="Map settings and key">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l8 4.5-8 4.5-8-4.5z" /><path d="M4 12.5l8 4.5 8-4.5" /><path d="M4 16.5l8 4.5 8-4.5" /></svg>
         </button>

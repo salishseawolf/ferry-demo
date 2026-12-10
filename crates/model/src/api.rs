@@ -548,14 +548,29 @@ pub struct Plan {
     pub to: u32,
     /// The trip day, `2026-12-24`.
     pub date: String,
+    /// Today's trip day, and the last WSF has published schedules for
+    /// (once known): the days that can be asked for.
+    pub today: String,
+    pub published_thru: Option<String>,
     /// When the car can be at the first terminal: the first sailing is
     /// one it can be in line for by then.
     pub ready_ms: i64,
     pub mode: Mode,
     pub party: Party,
+    /// Where to call on the way, in order.
+    #[serde(default)]
+    pub stops: Vec<PlanStop>,
     pub stay: Option<PlanStay>,
     /// The first few, first leaving first.
     pub options: Vec<PlanOption>,
+}
+
+/// A terminal to call at on the way, and how long to stay; 0 to pass
+/// through it (aboard, or changing boats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStop {
+    pub terminal: u32,
+    pub stay_min: u32,
 }
 
 /// How the party travels. Walking on would also take the sailings that
@@ -574,10 +589,15 @@ pub enum PlanStay {
     BackBy { ms: i64 },
 }
 
-/// One way to go, and with a stay, back.
+/// One way to go, by way of the stops, and with a stay, back.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlanOption {
-    pub out: PlanTrip,
+    /// The way there: a trip to each stop stayed at in turn, then to the
+    /// end.
+    pub there: Vec<PlanTrip>,
+    /// The time at each stop stayed at, from driving off to being in line
+    /// to go on.
+    pub stop_stays_ms: Vec<i64>,
     pub back: Option<PlanTrip>,
     /// From driving off at the far end to being in line to come back.
     pub stay_ms: Option<i64>,

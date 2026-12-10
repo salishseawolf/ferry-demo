@@ -3,7 +3,8 @@
 // boats' saved positions), at desk and phone sizes: no page errors, the
 // finder finds a boat, Kingston's timetable has sailings, arrival
 // advice and a next sailing, and Edmonds / Kingston's schedule opens for a
-// day picked ahead. Then again without WebGPU: the flat map,
+// day picked ahead, and planning a trip offers ways to go, with a stop on
+// the way, and there and back. Then again without WebGPU: the flat map,
 // over the baked basemap if there is one (`mise run tiles:basemap`), and
 // a note offering it back when WebGPU is asked for in the debug panel; and
 // without a 2D canvas either: the boats listed by route in the map's
@@ -121,6 +122,73 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       await wait(300);
       check(`${size}: and back`, await page.$eval("#finder-page", (p) => p.hidden));
     }
+    // Planning a trip: the route button, where from and to, ways to go for
+    // tomorrow, one chosen, a stop with a stay on the way, and a round
+    // trip; then back to searching.
+    await page.click("#mode-plan");
+    await wait(500);
+    const planning = await page.evaluate(() => ({
+      on: document.getElementById("finder").classList.contains("planning"),
+      row: document.querySelector("#finder-list .hit.selected .row")?.textContent,
+    }));
+    check(`${size}: the route button plans a trip`, planning.on && /Plan a trip/.test(planning.row), planning.row);
+    const field = (name, value) => page.evaluate((name, value) => {
+      const el = document.querySelector(`#finder-list .hit.selected [data-plan="${name}"]`);
+      if (!el) return null;
+      if (value === "+1") {
+        const day = new Date(`${el.min}T12:00:00Z`);
+        day.setUTCDate(day.getUTCDate() + 1);
+        value = day.toISOString().slice(0, 10);
+      }
+      el.value = value;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return value;
+    }, name, value);
+    const press = (action) => page.evaluate((action) =>
+      document.querySelector(`#finder-list .hit.selected [data-plan-action="${action}"]`)?.click(), action);
+    const options = () => page.evaluate(() => [...document.querySelectorAll("#finder-list .hit.selected .plan-option")].map((o) => ({
+      chosen: o.classList.contains("chosen"),
+      ferries: o.querySelectorAll(".steps .ferry").length,
+      stops: o.querySelectorAll(".steps .stop").length,
+      stay: !!o.querySelector(".stay"),
+      when: o.querySelector(".when")?.textContent,
+    })));
+    // Fauntleroy to Vashon Island.
+    await field("from", "9");
+    await wait(300);
+    await field("to", "22");
+    await wait(300);
+    const title = await page.$eval("#finder-list .hit.selected .name", (n) => n.textContent);
+    check(`${size}: from and to name the trip`, title === "Fauntleroy → Vashon Island", title);
+    const tomorrow = await field("date", "+1");
+    await wait(2500);
+    let ways = await options();
+    check(`${size}: ways to go tomorrow`, ways.length > 0 && ways[0].chosen && ways[0].ferries > 0, `${tomorrow}: ${ways.map((w) => w.when).join(", ")}`);
+    if (ways.length > 1) {
+      await page.evaluate(() => document.querySelectorAll("#finder-list .hit.selected .plan-option")[1].click());
+      await wait(500);
+      ways = await options();
+      check(`${size}: another way chosen`, ways[1].chosen && !ways[0].chosen);
+    }
+    // An hour at Southworth on the way.
+    await press("add_stop");
+    await wait(300);
+    await field("stop:0", "20");
+    await wait(300);
+    await field("stay:0", "60");
+    await wait(2500);
+    ways = await options();
+    check(`${size}: a stop on the way`, ways.length > 0 && ways.every((w) => w.stops === 1), `${ways.length} ways, ${ways.map((w) => w.when).join(", ")}`);
+    await press("remove_stop:0");
+    await wait(300);
+    await field("return", "stay");
+    await wait(2500);
+    ways = await options();
+    check(`${size}: there and back`, ways.length > 0 && ways.every((w) => w.stay), `${ways.length} round trips`);
+    await page.click("#mode-plan");
+    await wait(500);
+    const searching = await page.evaluate(() => !document.getElementById("finder").classList.contains("planning") && getComputedStyle(document.querySelector("#finder .field")).display !== "none");
+    check(`${size}: and back to searching`, searching);
     if (phone) await checkSheet(page, check, size);
     check(`${size}: no page errors`, errors.length === 0, errors.slice(0, 3).join(" | "));
     await browser.close();

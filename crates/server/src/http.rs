@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=60");
         let plan: Plan = serde_json::from_str(&body).unwrap();
-        let departs: Vec<i64> = plan.options.iter().map(|o| o.out.departs_ms).collect();
+        let departs: Vec<i64> = plan.options.iter().map(|o| o.there[0].departs_ms).collect();
         assert_eq!(
             departs,
             [now + calendar::HOUR_MS, now + 2 * calendar::HOUR_MS]

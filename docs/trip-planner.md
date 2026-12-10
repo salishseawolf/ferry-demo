@@ -166,8 +166,18 @@ Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
   then, the same rule as a change of boat (decided 2026-12-09; it first
   bounded the departure, which offered sailings whose "be there" time had
   passed). The answer echoes it as `ready_ms`.
-- **Answer:** `Plan`, its `options` each a way there, and with a stay a way
-  back, with legs, connections, risk, fares and the stay.
+- **Stops** (added with plan mode): `via=22:60,20`, each a terminal and
+  the minutes to stay (0 or none to pass through), at most 4, none the same
+  as the one before. A stop with a stay splits the way there into parts:
+  `plan::journeys` takes each way to the first such stop `plan` offers,
+  then from each stop, once the stay is up, the way that arrives first. A
+  pass-through stop must lie on the part's way, aboard or changing boats
+  (the search's paths are filtered for it).
+- **Answer:** `Plan`, its `options` each a way there (`there`, one trip per
+  part, with `stop_stays_ms`), and with a stay a way back, with legs,
+  connections, risk, fares and the stay.
+- **Today's default** `after` is now to the minute, so a minute's asks
+  share one memoized plan.
 - **Sailings:** the published schedules for the trip day and the next (or,
   with a stay, each day it may reach); 503 while the first day is loading,
   404 `not_published` for a day gone or not yet published.
@@ -194,12 +204,38 @@ Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
 
 ### 7. UI
 
-- Typing two terminals in the search bar ("From → To") switches to
-  planning.
-- An options list, each option a compact timeline (ferry, wait, ferry) with
-  fare, risk and flags.
-- Choosing one lights its legs on the map with the existing highlighting.
-- Phones: options in the bottom sheet.
+Done 2026-12-09 (`src/trip.rs`, pure and unit-tested; the finder renders
+and wires it). Reworked the same day from typed "From → To" to a mode
+switch with fields, and stops on the way:
+
+- **Plan mode:** a route button beside the map settings switches the
+  finder from searching to planning (pressed while planning); a "Plan a
+  trip" heading takes the search field's place, so the field keeps nearly
+  its full width when searching. Pressed again, it's back to searching.
+- **Where:** From and To pick from the terminals by name (swap button
+  between them); up to 4 stops, each with a stay at least (pass through, 30
+  min to 24 h) and a remove button. While From or To is open, a terminal
+  clicked on the map fills it. The trip's title follows ("Fauntleroy →
+  Southworth → Vashon Island").
+- **Choices:** the day (bounded by today and the last published), when the
+  car can be at the first terminal (now by default), coming back (one way,
+  after a stay of at least N hours, or back by a time; straight home, not
+  back through the stops), and "Who's going" folded into a line (vehicle,
+  senior driver, passengers), open once it's other than a car and driver.
+  They're kept across trips and modes.
+- **Ways to go** as cards: times (with the day where it's not the one
+  asked), ferries, time between boats, fare for the party, the chance of a
+  missed connection in words (marked where it matters), then "Be at X by",
+  each ferry with its boat, reservations and footnotes, each change with
+  its spare time, record and the next boat if missed, each stop's time
+  there and "Back in line at X by"; a round trip adds the stay and the way
+  back.
+- **Map:** the chosen way's legs and terminals lit, everything else faded;
+  the map flies to them once the plan arrives, and on choosing another.
+- **Phones:** all of it in the bottom sheet, as other details are.
+- `dev:smoke` checks the route button, From and To naming the trip, ways
+  to go for tomorrow, choosing another, a stop with a stay, a round trip,
+  and back to searching, at every size and map mode.
 
 ### Testing
 

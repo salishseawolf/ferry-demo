@@ -22,6 +22,7 @@ use crate::perf::FrameStats;
 use crate::terminals::Terminals;
 use crate::terrain::Manifest;
 use crate::tiles::TerrainLoader;
+use crate::trip::TripForm;
 use crate::view::STYLE_CARTOGRAPHIC;
 
 use super::bake::{self, Bake};
@@ -46,6 +47,8 @@ const START_ALTITUDE_M: f64 = 0.045 * EARTH_RADIUS_M;
 /// minutes) this long.
 const CROSSINGS_KEEP_MS: f64 = 5.0 * 60_000.0;
 const SCHEDULES_KEEP_MS: f64 = 10.0 * 60_000.0;
+/// Plans for today follow the arrival advice, which moves by the minute.
+const PLANS_KEEP_MS: f64 = 60_000.0;
 /// A boat's latest loads change as it leaves a dock: kept a minute.
 const VESSEL_LOADS_KEEP_MS: f64 = 60_000.0;
 
@@ -177,6 +180,11 @@ pub(super) async fn run() -> Result<(), String> {
         older: None,
         day_schedules: Fetches::new(SCHEDULES_KEEP_MS),
         day: None,
+        trip_form: TripForm::default(),
+        trip_chosen: 0,
+        plans: Fetches::new(PLANS_KEEP_MS),
+        trip_flown: None,
+        planning: false,
         advice_check: Fetches::new(SCHEDULES_KEEP_MS),
         fleet: Fleet::default(),
         terminals: Terminals::default(),
@@ -368,6 +376,13 @@ pub(super) async fn run() -> Result<(), String> {
             app.find(Target::Route(r as usize));
         }
     });
+    // Planning a trip, and back to searching by name.
+    listen(
+        &element("mode-plan")?.into(),
+        "click",
+        &app,
+        |app, _: web_sys::Event| app.set_planning(!app.planning),
+    );
     let finder_input = element("finder-input")?;
     listen(&finder_input, "input", &app, |app, _: web_sys::Event| {
         app.search()
@@ -453,6 +468,24 @@ pub(super) async fn run() -> Result<(), String> {
                 app.open_older(&button);
                 return;
             }
+            // A trip's buttons: a stop added or removed, the ends swapped.
+            if let Some(button) =
+                (clicked.as_ref()).and_then(|el| el.closest("[data-plan-action]").ok().flatten())
+            {
+                let action = button.get_attribute("data-plan-action").unwrap_or_default();
+                app.trip_field(&action, "");
+                return;
+            }
+            // A trip's way to go, chosen (not its fields).
+            let option = (clicked.as_ref())
+                .filter(|el| el.closest("[data-plan]").ok().flatten().is_none())
+                .and_then(|el| el.closest("[data-plan-option]").ok().flatten())
+                .and_then(|el| el.get_attribute("data-plan-option"))
+                .and_then(|i| i.parse::<usize>().ok());
+            if let Some(i) = option {
+                app.choose_trip(i);
+                return;
+            }
             // Other clicks within an open match's details (scrolling
             // notices) stay.
             let on_row = (clicked.as_ref())
@@ -495,6 +528,27 @@ pub(super) async fn run() -> Result<(), String> {
     // A day picked for a route's schedule, in its details or on the page.
     for at in [finder_list.clone(), element("finder-page")?] {
         listen(&at.into(), "change", &app, |app, e: web_sys::Event| {
+            // A trip's choices: fields marked data-plan, read as checked
+            // for a checkbox, as their value otherwise.
+            let field = (e.target())
+                .and_then(|t| t.dyn_into::<Element>().ok())
+                .filter(|el| el.has_attribute("data-plan"));
+            if let Some(field) = field {
+                let read = |key: &str| js_sys::Reflect::get(&field, &key.into()).ok();
+                let value = if field.get_attribute("type").as_deref() == Some("checkbox") {
+                    read("checked")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        .to_string()
+                } else {
+                    read("value")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default()
+                };
+                let name = field.get_attribute("data-plan").unwrap_or_default();
+                app.trip_field(&name, &value);
+                return;
+            }
             let input = (e.target())
                 .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
                 .filter(|i| i.has_attribute("data-day-route"));

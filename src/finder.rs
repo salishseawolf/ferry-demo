@@ -31,12 +31,14 @@ const AHEAD_MS: f64 = 12.0 * 3_600_000.0;
 const SAILINGS_LISTED: usize = 4;
 
 /// Something the finder can find: a boat or terminal by WSF id, or a
-/// route by index into the routes riders know.
+/// route by index into the routes riders know; or in plan mode, the trip
+/// being planned (see `trip`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Vessel(u32),
     Terminal(u32),
     Route(usize),
+    Trip,
 }
 
 /// A match as listed.
@@ -90,6 +92,8 @@ pub struct Info {
     pub day_choice: Option<DayChoice>,
     /// Where to read more, opened in a new tab.
     pub wikipedia: Option<String>,
+    /// A trip's choices and ways to go.
+    pub plan: Option<crate::trip::PlanView>,
 }
 
 /// A route's schedule for a day the reader picks, from the current trip
@@ -324,6 +328,8 @@ impl Scope<'_> {
                 .find(|t| t.id == id)
                 .map(|t| self.terminal(t)),
             Target::Route(i) => self.routes.get(i).map(|r| self.route(i, r)),
+            // Built from the plan fetched for the choices made (`trip::view`).
+            Target::Trip => None,
         }
         .unwrap_or_default()
     }
@@ -1239,6 +1245,7 @@ impl Scope<'_> {
             load_charts: self.load_charts(self.fetched.route_loads(i)),
             day_choice,
             wikipedia: None,
+            plan: None,
         }
     }
 }
@@ -1389,8 +1396,13 @@ pub use dom::{Finder, Sheet};
 mod dom {
     use std::collections::HashMap;
 
+    use ferry_model::api::Vehicle;
     use wasm_bindgen::JsCast;
     use web_sys::{Document, Element, HtmlInputElement};
+
+    use crate::trip::{
+        MAX_PASSENGERS, MAX_STAY_HOURS, MAX_STOPS, PlanView, Return, STOP_STAYS, Step, StepKind,
+    };
 
     use super::{
         DayChoice, Entry, Info, OutcomeKind, Page, PageBody, Timetable, TimetableRow, Urgency, When,
@@ -1585,6 +1597,18 @@ mod dom {
 
         fn root(&self) -> Option<Element> {
             self.list.closest("#finder").ok().flatten()
+        }
+
+        /// Marks the finder as planning a trip (`.planning` on #finder), its
+        /// button (#mode-plan) pressed.
+        pub fn set_planning(&self, planning: bool) {
+            if let Some(root) = self.root() {
+                let _ = root.class_list().toggle_with_force("planning", planning);
+            }
+            if let Some(button) = self.document().get_element_by_id("mode-plan") {
+                let pressed = if planning { "true" } else { "false" };
+                let _ = button.set_attribute("aria-pressed", pressed);
+            }
         }
 
         /// Sets how much of a phone's screen the sheet takes.
@@ -1782,6 +1806,9 @@ mod dom {
                 }
             }
             let document = self.document();
+            if let Some(plan) = &info.plan {
+                add_plan(&document, &inner, plan);
+            }
             if !info.facts.is_empty() {
                 let dl = add(&document, &inner, "dl", "", "");
                 for (label, value) in &info.facts {
@@ -2034,6 +2061,246 @@ mod dom {
         add(document, &boat, "sup", "marks", &row.marks);
         if detailed && let Some(outcome) = &row.outcome {
             add(document, &item, "span", "detail", &outcome.detail);
+        }
+    }
+
+    /// A trip's choices, then its ways to go, the chosen one marked.
+    fn add_plan(document: &Document, parent: &Element, plan: &PlanView) {
+        let form = &plan.form;
+        add_route(document, parent, plan);
+        let fields = add(document, parent, "div", "plan-form", "");
+        let field = |label: &str, tag: &str, name: &str| {
+            let wrap = add(document, &fields, "label", "", "");
+            add(document, &wrap, "span", "", label);
+            let el = add(document, &wrap, tag, "", "");
+            let _ = el.set_attribute("data-plan", name);
+            el
+        };
+        let set = |el: &Element, pairs: &[(&str, &str)]| {
+            for (name, value) in pairs {
+                let _ = el.set_attribute(name, value);
+            }
+        };
+        let options = |el: &Element, choices: &[(&str, &str)], chosen: &str| {
+            for (value, text) in choices {
+                let o = add(document, el, "option", "", text);
+                let _ = o.set_attribute("value", value);
+                if *value == chosen {
+                    let _ = o.set_attribute("selected", "");
+                }
+            }
+        };
+        let day = field("Day", "input", "date");
+        set(&day, &[("type", "date")]);
+        if let Some(date) = form.date.as_ref().or(plan.first_date.as_ref()) {
+            set(&day, &[("value", date)]);
+        }
+        for (name, bound) in [("min", &plan.first_date), ("max", &plan.last_date)] {
+            if let Some(bound) = bound {
+                set(&day, &[(name, bound)]);
+            }
+        }
+        let after = field("At the terminal from", "input", "after");
+        set(&after, &[("type", "time")]);
+        if let Some(clock) = &form.after {
+            set(&after, &[("value", clock)]);
+        }
+        let back = field("Coming back", "select", "return");
+        let chosen = match form.back {
+            Return::OneWay => "one_way",
+            Return::Stay(_) => "stay",
+            Return::BackBy(_) => "back_by",
+        };
+        let choices = [
+            ("one_way", "No, one way"),
+            ("stay", "After a stay of"),
+            ("back_by", "Back by"),
+        ];
+        options(&back, &choices, chosen);
+        match &form.back {
+            Return::OneWay => {}
+            Return::Stay(hours) => {
+                let el = field("Hours at least", "input", "stay_hours");
+                let max = MAX_STAY_HOURS.to_string();
+                let value = hours.to_string();
+                set(
+                    &el,
+                    &[
+                        ("type", "number"),
+                        ("min", "1"),
+                        ("max", &max),
+                        ("value", &value),
+                    ],
+                );
+            }
+            Return::BackBy(clock) => {
+                let el = field("Back at the start by", "input", "back_by");
+                set(&el, &[("type", "time"), ("value", clock)]);
+            }
+        }
+        // Who's going, folded into a line unless it's other than a car with
+        // its driver.
+        let who = add(document, parent, "details", "plan-party", "");
+        if plan.party_changed {
+            let _ = who.set_attribute("open", "");
+        }
+        add(
+            document,
+            &who,
+            "summary",
+            "",
+            &format!("Who's going: {}", plan.party),
+        );
+        let fields = add(document, &who, "div", "plan-form", "");
+        let field = |label: &str, tag: &str, name: &str| {
+            let wrap = add(document, &fields, "label", "", "");
+            add(document, &wrap, "span", "", label);
+            let el = add(document, &wrap, tag, "", "");
+            let _ = el.set_attribute("data-plan", name);
+            el
+        };
+        let vehicle = field("Vehicle", "select", "vehicle");
+        let chosen = match form.vehicle {
+            Vehicle::Car => "car",
+            Vehicle::SmallCar => "small_car",
+            Vehicle::Motorcycle => "motorcycle",
+        };
+        let choices = [
+            ("car", "Car, under 22 ft"),
+            ("small_car", "Car, under 14 ft"),
+            ("motorcycle", "Motorcycle"),
+        ];
+        options(&vehicle, &choices, chosen);
+        let senior = field("Driver 65+ or with a disability", "input", "senior_driver");
+        set(&senior, &[("type", "checkbox")]);
+        if form.senior_driver {
+            set(&senior, &[("checked", "")]);
+        }
+        let max = MAX_PASSENGERS.to_string();
+        for (label, name, n) in [
+            ("Adult passengers", "adults", form.adults),
+            ("Senior passengers", "seniors", form.seniors),
+            ("Youth, 18 and under", "youth", form.youth),
+        ] {
+            let el = field(label, "input", name);
+            let value = n.to_string();
+            set(
+                &el,
+                &[
+                    ("type", "number"),
+                    ("min", "0"),
+                    ("max", &max),
+                    ("value", &value),
+                ],
+            );
+        }
+        if !plan.status.is_empty() {
+            add(document, parent, "p", "plan-status", &plan.status);
+        }
+        let list = add(document, parent, "ol", "plan-options", "");
+        for (i, option) in plan.options.iter().enumerate() {
+            let class = if i == plan.chosen {
+                "plan-option chosen"
+            } else {
+                "plan-option"
+            };
+            let item = add(document, &list, "li", class, "");
+            let _ = item.set_attribute("data-plan-option", &i.to_string());
+            let _ = item.set_attribute("tabindex", "0");
+            let head = add(document, &item, "div", "head", "");
+            add(document, &head, "span", "when", &option.heading);
+            add(document, &head, "span", "summary", &option.summary);
+            if let Some(risk) = &option.risk {
+                let class = if option.risky { "risk risky" } else { "risk" };
+                add(document, &item, "div", class, risk);
+            }
+            add_steps(document, &item, &option.out);
+            if let Some(stay) = &option.stay {
+                add(document, &item, "div", "stay", stay);
+            }
+            add_steps(document, &item, &option.back);
+        }
+    }
+
+    /// Where from, the stops on the way (each with its stay), and where to.
+    fn add_route(document: &Document, parent: &Element, plan: &PlanView) {
+        let form = &plan.form;
+        let route = add(document, parent, "div", "plan-route", "");
+        let pick = |parent: &Element, label: &str, name: &str, chosen: Option<u32>| {
+            let wrap = add(document, parent, "label", "end", "");
+            add(document, &wrap, "span", "", label);
+            let select = add(document, &wrap, "select", "", "");
+            let _ = select.set_attribute("data-plan", name);
+            let none = add(document, &select, "option", "", "Choose a terminal");
+            let _ = none.set_attribute("value", "");
+            for (id, name) in &plan.terminals {
+                let o = add(document, &select, "option", "", name);
+                let _ = o.set_attribute("value", &id.to_string());
+                if chosen == Some(*id) {
+                    let _ = o.set_attribute("selected", "");
+                }
+            }
+            wrap
+        };
+        let button = |parent: &Element, class: &str, text: &str, action: &str, label: &str| {
+            let b = add(document, parent, "button", class, text);
+            let _ = b.set_attribute("type", "button");
+            let _ = b.set_attribute("data-plan-action", action);
+            let _ = b.set_attribute("aria-label", label);
+            let _ = b.set_attribute("title", label);
+        };
+        let from = pick(&route, "From", "from", form.from);
+        button(&from, "swap", "⇅", "swap", "Swap from and to");
+        for (i, stop) in form.stops.iter().enumerate() {
+            let row = add(document, &route, "div", "stop", "");
+            pick(
+                &row,
+                &format!("Stop {}", i + 1),
+                &format!("stop:{i}"),
+                stop.terminal,
+            );
+            let wrap = add(document, &row, "label", "stay", "");
+            add(document, &wrap, "span", "", "Stay at least");
+            let stay = add(document, &wrap, "select", "", "");
+            let _ = stay.set_attribute("data-plan", &format!("stay:{i}"));
+            for (min, text) in STOP_STAYS {
+                let o = add(document, &stay, "option", "", text);
+                let _ = o.set_attribute("value", &min.to_string());
+                if min == stop.stay_min {
+                    let _ = o.set_attribute("selected", "");
+                }
+            }
+            let label = format!("Remove stop {}", i + 1);
+            button(&row, "remove", "×", &format!("remove_stop:{i}"), &label);
+        }
+        if form.stops.len() < MAX_STOPS {
+            button(
+                &route,
+                "add",
+                "+ Add a stop",
+                "add_stop",
+                "Add a stop on the way",
+            );
+        }
+        pick(&route, "To", "to", form.to);
+    }
+
+    fn add_steps(document: &Document, parent: &Element, steps: &[Step]) {
+        if steps.is_empty() {
+            return;
+        }
+        let list = add(document, parent, "ul", "steps", "");
+        for step in steps {
+            let class = match step.kind {
+                StepKind::Start => "start",
+                StepKind::Ferry => "ferry",
+                StepKind::Change => "change",
+                StepKind::Stop => "stop",
+            };
+            let item = add(document, &list, "li", class, &step.text);
+            for detail in &step.details {
+                add(document, &item, "div", "detail", detail);
+            }
         }
     }
 

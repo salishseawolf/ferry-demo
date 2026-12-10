@@ -90,7 +90,36 @@ impl App {
                     .collect(),
                 ..Highlight::default()
             },
+            Target::Trip => self.lit_trip(),
         }
+    }
+
+    /// A trip: its ends and stops as chosen, and once planned, the legs and
+    /// terminals of the way to go chosen, with everything else faded.
+    fn lit_trip(&self) -> Highlight {
+        let form = &self.trip_form;
+        let stops = form.stops.iter().filter_map(|s| s.terminal);
+        let mut lit = Highlight {
+            terminals: [form.from, form.to]
+                .into_iter()
+                .flatten()
+                .chain(stops)
+                .collect(),
+            dim: true,
+            ..Highlight::default()
+        };
+        let Some(plan) = self.trip_plan() else {
+            return lit;
+        };
+        for (a, b) in crate::trip::lit_pairs(plan, self.trip_chosen) {
+            lit.terminals.extend([a, b]);
+            for r in legs_between(&self.legs, a, b) {
+                if !lit.routes.contains(&r) {
+                    lit.routes.push(r);
+                }
+            }
+        }
+        lit
     }
 
     /// Boat `i` (in the fleet) with, under way, the legs of its trip and

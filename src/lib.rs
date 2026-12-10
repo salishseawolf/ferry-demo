@@ -30,6 +30,7 @@ mod terminals;
 mod terrain;
 #[cfg(target_arch = "wasm32")]
 mod tiles;
+mod trip;
 mod view;
 #[cfg(target_arch = "wasm32")]
 mod web;
