@@ -181,10 +181,16 @@ Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
   Usual crossing times are the last 30 days' medians.
 - **Memoized** per normalized query for its max-age: a minute for today
   (the advice moves), 10 minutes for other days.
-- **Rate limit: still to settle with the cluster side before the UI ships
-  it.** A plan takes well under a millisecond of search plus copying the
-  day's schedules, and repeats are memoized, so the risk is many distinct
-  queries rather than any one.
+- **Memo cap:** at most 2,000 statistics and plans are kept at once; past
+  it, the one going stale soonest goes. Many distinct queries (one client
+  or many) can't grow memory past that.
+- **Rate limit: to set on the cluster side before the UI ships it.**
+  Proposed 2026-12-09: 60 a minute per client IP with bursts of 30, as a
+  Traefik `rateLimit` middleware on `/api/v1/plan` only, keyed on the real
+  client IP (`X-Forwarded-For` at the right depth if anything sits in
+  front of Traefik). A plan takes well under a millisecond of search plus
+  copying the day's schedules, and repeats are memoized, so the risk is
+  many distinct queries rather than any one.
 
 ### 7. UI
 

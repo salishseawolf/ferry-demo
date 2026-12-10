@@ -48,6 +48,10 @@ const FARES_MAX_AGE_S: u32 = 3600;
 /// ahead, the schedules, checked every 10 minutes.
 const PLAN_TODAY_MAX_AGE_S: u32 = 60;
 const PLAN_MAX_AGE_S: u32 = 600;
+/// The most statistics and plans kept at once: plans asked many ways (or
+/// many clients' worth) can't fill memory. Past it, the one going stale
+/// soonest goes.
+const MEMO_MAX: usize = 2_000;
 /// Boat positions are fetched every 10 s and retried within the minute: an
 /// answer older than this means recording has stopped.
 const RECORDING_MAX_AGE_S: i64 = 120;
@@ -253,11 +257,20 @@ impl AppState {
         (left_s > 0).then(|| (doc.clone(), left_s as u32))
     }
 
-    /// Keeps a statistics document for `max_age_s`; those gone stale go.
+    /// Keeps a statistics document (or a plan) for `max_age_s`; those gone
+    /// stale go, and past `MEMO_MAX`, the one going stale soonest.
     fn cache_stats(&self, key: String, doc: Arc<Doc>, max_age_s: u32) {
         let now = now_ms();
         let mut stats = self.stats.lock().unwrap();
         stats.retain(|_, (fresh_until_ms, _)| *fresh_until_ms > now);
+        if stats.len() >= MEMO_MAX && !stats.contains_key(&key) {
+            let soonest = (stats.iter())
+                .min_by_key(|(_, (fresh_until_ms, _))| *fresh_until_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(soonest) = soonest {
+                stats.remove(&soonest);
+            }
+        }
         stats.insert(key, (now + i64::from(max_age_s) * 1000, doc));
     }
 
@@ -1230,6 +1243,25 @@ mod tests {
         let doc = Doc::json(&serde_json::json!({}));
         state.cache_stats("advice?days=14".into(), doc, 0);
         assert!(state.cached_stats("advice?days=14").is_none());
+        // Kept to MEMO_MAX: the one going stale soonest goes first.
+        let doc = Doc::json(&serde_json::json!({}));
+        state.cache_stats("short".into(), doc.clone(), 60);
+        for i in 0..MEMO_MAX {
+            state.cache_stats(format!("plan{i}"), doc.clone(), 600);
+        }
+        assert_eq!(state.stats.lock().unwrap().len(), MEMO_MAX);
+        assert!(state.cached_stats("short").is_none());
+        assert!(
+            state
+                .cached_stats("crossings?route=edmonds-kingston&days=30")
+                .is_none()
+        );
+        assert!(state.cached_stats("plan0").is_some());
+        assert!(
+            state
+                .cached_stats(&format!("plan{}", MEMO_MAX - 1))
+                .is_some()
+        );
     }
 
     #[tokio::test]
