@@ -140,9 +140,18 @@ user.
 
 ### 5. Round trips
 
-- Outbound, a stay ("at least N hours" or "back by T"), then return.
-- Paired options with time at the destination and the combined round-trip
-  fare.
+Done 2026-12-09 (`plan::round_trips`, pure and unit-tested like phase 4):
+
+- For each way there `plan` offers, a way back: with "at least N
+  minutes", the first back after the stay; with "back by T", the last
+  back arriving by then (the less risky of two leaving alike). A way there
+  with no way back is dropped, so up to 5 round trips.
+- The stay runs from driving off at the far end to being in line to come
+  back (the return's arrive-by time).
+- Each pair carries the chance of missing a connection either way and
+  the two ways' fares added (WSF's round-trip fare, see phase 3).
+- Overnight stays work when the sailings given span the days: phase 6
+  loads each day the stay may reach (a stay is capped there).
 
 ### 6. API
 
