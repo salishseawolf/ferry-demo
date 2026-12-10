@@ -66,6 +66,26 @@ pub fn is_date(s: &str) -> bool {
     (1..=12).contains(&m) && civil(days_from_civil(y, m, d)) == (y, m, d)
 }
 
+/// The day number (days since 1970-01-01) of a date written as
+/// `2026-10-30`, if it's a real one.
+pub fn day_of(date: &str) -> Option<i64> {
+    if !is_date(date) {
+        return None;
+    }
+    let (y, m, d) = (
+        date[0..4].parse().ok()?,
+        date[5..7].parse().ok()?,
+        date[8..10].parse().ok()?,
+    );
+    Some(days_from_civil(y, m, d))
+}
+
+/// A day number's date, as `2026-10-30`.
+pub fn date_of(day: i64) -> String {
+    let (y, m, d) = civil(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// Days since 1970-01-01 of a date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -193,7 +213,9 @@ mod tests {
         assert_eq!(trip_date(utc), "2026-12-24");
         for good in ["2026-12-24", "2028-02-29"] {
             assert!(is_date(good), "{good}");
+            assert_eq!(day_of(good).map(date_of).as_deref(), Some(good));
         }
+        assert_eq!(day_of("2026-12-25"), Some(days_from_civil(2026, 12, 25)));
         for bad in [
             "2027-02-29",
             "2026-13-01",
@@ -203,6 +225,7 @@ mod tests {
             "",
         ] {
             assert!(!is_date(bad), "{bad}");
+            assert_eq!(day_of(bad), None, "{bad}");
         }
     }
 

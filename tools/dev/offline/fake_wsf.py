@@ -19,6 +19,10 @@ does, to try how the server reloads.
 
 FAKE_WSF_PUBLISHED_DAYS sets how many days ahead schedules are published
 (default 21), as WSF's validdaterange says.
+
+Fares answer with WSF's of 2026-12-09 for 60 days ahead (FAKE_WSF_FARE_DAYS),
+with every vehicle fare up a quarter from FAKE_WSF_FARE_CHANGE_DAYS ahead
+(default 30), as a season's surcharge would, to try finding the change.
 """
 
 import json
@@ -33,6 +37,8 @@ ANSWERS = Path(__file__).parent / "answers"
 DROP = os.environ.get("FAKE_WSF_DROP", "").split()
 FLUSH_MOVES = os.environ.get("FAKE_WSF_FLUSH_MOVES") == "1"
 PUBLISHED_DAYS = int(os.environ.get("FAKE_WSF_PUBLISHED_DAYS", "21"))
+FARE_DAYS = int(os.environ.get("FAKE_WSF_FARE_DAYS", "60"))
+FARE_CHANGE_DAYS = int(os.environ.get("FAKE_WSF_FARE_CHANGE_DAYS", "30"))
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
 VESSELS = {"Kitsap": 6, "Cathlamet": 1, "Salish": 66, "Walla Walla": 36, "Spokane": 32}
@@ -121,6 +127,21 @@ def schedule(day, route):
     return head | {"TerminalCombos": combos}
 
 
+def fares(day):
+    """WSF's fares for `day`, vehicles' up a quarter from FARE_CHANGE_DAYS
+    ahead; None outside the days fares are published for."""
+    ahead = (day - datetime.now(PACIFIC).date()).days
+    if not 0 <= ahead <= FARE_DAYS:
+        return None
+    answer = json.loads((ANSWERS / "fares_rest_farelineitemsverbose.json").read_text())
+    if ahead >= FARE_CHANGE_DAYS:
+        for items in answer["LineItems"]:
+            for item in items:
+                if item["Category"] != "Passenger":
+                    item["Amount"] = round(item["Amount"] * 1.25, 2)
+    return answer
+
+
 def dropped(route, combo):
     leg = f"{route}:{combo['DepartingTerminalID']}"
     return leg in DROP or f"{leg}>{combo['ArrivingTerminalID']}" in DROP
@@ -139,6 +160,16 @@ class Handler(BaseHTTPRequestHandler):
             today = datetime.now(PACIFIC).replace(hour=0, minute=0, second=0, microsecond=0)
             thru = today + timedelta(days=PUBLISHED_DAYS)
             body = json.dumps({"DateFrom": wsf_date(today), "DateThru": wsf_date(thru)})
+        elif parts == ["fares", "rest", "cacheflushdate"]:
+            today = datetime.now(PACIFIC).replace(hour=0, minute=0, second=0, microsecond=0)
+            body = json.dumps(wsf_date(today))
+        elif parts == ["fares", "rest", "validdaterange"]:
+            today = datetime.now(PACIFIC).replace(hour=0, minute=0, second=0, microsecond=0)
+            thru = today + timedelta(days=FARE_DAYS)
+            body = json.dumps({"DateFrom": wsf_date(today), "DateThru": wsf_date(thru)})
+        elif parts[:3] == ["fares", "rest", "farelineitemsverbose"] and len(parts) == 4:
+            answer = fares(date.fromisoformat(parts[3]))
+            body = None if answer is None else json.dumps(answer)
         elif parts[:3] == ["schedule", "rest", "routes"] and len(parts) == 4:
             body = json.dumps([{"RouteID": r} for r in (13, 6) if str(r) not in DROP])
         elif parts[:3] == ["schedule", "rest", "schedule"] and len(parts) == 5:

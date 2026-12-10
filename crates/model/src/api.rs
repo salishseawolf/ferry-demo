@@ -452,6 +452,92 @@ pub struct TerminalCheck {
     pub predicted: f64,
 }
 
+/// `GET /fares?from=…&to=…&date=…`: WSF's one-way fares from one terminal
+/// to another on a trip date, and what a party pays (a car with its driver
+/// unless asked otherwise). A round trip costs the two one-way fares: WSF
+/// collects each fare on one side only, so the other direction's items
+/// are 0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fares {
+    pub from: u32,
+    pub to: u32,
+    pub date: String,
+    /// Where WSF collects which fares, in its words.
+    pub collection: String,
+    pub items: Vec<FareItem>,
+    pub party: Party,
+    /// None when a fare the party needs isn't sold on this crossing.
+    pub quote: Option<Quote>,
+    /// The last day fares are published for.
+    pub fares_thru: String,
+}
+
+/// One of WSF's fares for a single trip (passes and multi-ride cards are
+/// left out).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FareItem {
+    /// WSF's fare line item id.
+    pub id: u32,
+    pub name: String,
+    /// WSF's grouping: "Passenger", "Vehicle, Motorcycle, and Stowage
+    /// Fares", "Vehicle Length-Based".
+    pub category: String,
+    pub cents: u32,
+}
+
+/// Who's travelling with a car: its driver rides on the vehicle's fare.
+/// Walking on would be a party without a vehicle, for later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Party {
+    pub vehicle: Vehicle,
+    /// A driver 65 or over, or with a disability, pays less.
+    pub senior_driver: bool,
+    /// Passengers besides the driver: 19 to 64, 65 and over or with a
+    /// disability, and 18 and under.
+    pub adults: u32,
+    pub seniors: u32,
+    pub youth: u32,
+}
+
+impl Default for Party {
+    fn default() -> Self {
+        Self {
+            vehicle: Vehicle::Car,
+            senior_driver: false,
+            adults: 0,
+            seniors: 0,
+            youth: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Vehicle {
+    /// Under 22 feet: WSF's standard vehicle.
+    Car,
+    /// Under 14 feet.
+    SmallCar,
+    Motorcycle,
+}
+
+/// What a party pays: each fare it needs, how many, and the total.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Quote {
+    pub lines: Vec<QuoteLine>,
+    pub cents: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuoteLine {
+    /// The fare's id in `items`, or None for passengers riding free where
+    /// WSF sells no passenger fare (between the San Juan islands).
+    pub item: Option<u32>,
+    pub name: String,
+    pub count: u32,
+    pub cents: u32,
+}
+
 /// The body of every error response, with a matching HTTP status.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApiError {

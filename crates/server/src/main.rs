@@ -15,6 +15,7 @@ mod advice;
 mod calendar;
 mod config;
 mod db;
+mod fares;
 mod history;
 mod http;
 mod live;
@@ -97,6 +98,7 @@ async fn main() -> Result<()> {
     // Schedules are fetched by date, which a replay file can't answer.
     if let Some(wsf) = wsf.as_ref().filter(|w| !w.is_replay()) {
         schedule::spawn(pool.clone(), wsf.clone(), state.clone());
+        fares::spawn(wsf.clone(), state.clone());
     }
     reference::spawn(
         pool.clone(),

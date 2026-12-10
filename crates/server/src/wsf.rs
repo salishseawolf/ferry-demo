@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
-use ferry_model::api::{Destination, LiveVessel, Loading, Notice, Sailing, VesselInfo};
+use ferry_model::api::{Destination, FareItem, LiveVessel, Loading, Notice, Sailing, VesselInfo};
 use ferry_model::geo::LonLat;
 use ferry_model::terminal::Terminal;
 use ferry_model::text::{collapse_spaces, decode_entities, plain_text};
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::db;
+use crate::fares;
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -636,6 +637,94 @@ pub fn parse_valid_thru(json: &str) -> Option<i64> {
         date_thru: String,
     }
     wsf_date_ms(&serde_json::from_str::<Range>(json).ok()?.date_thru)
+}
+
+/// A validdaterange answer: the first and last days it covers, as WSF
+/// dates (each day's local midnight).
+pub fn parse_valid_range(json: &str) -> Option<(i64, i64)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Range {
+        date_from: String,
+        date_thru: String,
+    }
+    let range: Range = serde_json::from_str(json).ok()?;
+    Some((
+        wsf_date_ms(&range.date_from)?,
+        wsf_date_ms(&range.date_thru)?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WsfFares {
+    terminal_combo_verbose: Vec<WsfFareCombo>,
+    line_item_lookup: Vec<WsfFareLookup>,
+    line_items: Vec<Vec<WsfFareItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WsfFareCombo {
+    #[serde(rename = "DepartingTerminalID")]
+    departing_terminal_id: u32,
+    #[serde(rename = "ArrivingTerminalID")]
+    arriving_terminal_id: u32,
+    collection_description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WsfFareLookup {
+    terminal_combo_index: usize,
+    line_item_index: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WsfFareItem {
+    #[serde(rename = "FareLineItemID")]
+    fare_line_item_id: u32,
+    fare_line_item: String,
+    category: String,
+    direction_independent: bool,
+    amount: f64,
+}
+
+/// A fares `farelineitemsverbose/{date}` answer: each pair of terminals'
+/// one-way fares for a single trip. Passes and multi-ride cards
+/// (direction independent) are left out.
+pub fn parse_fares(json: &str) -> Result<fares::Table> {
+    let raw: WsfFares = serde_json::from_str(json)?;
+    let text = |s: &str| collapse_spaces(&plain_text(s)).replace(" ,", ",");
+    let mut table = fares::Table::new();
+    for lookup in raw.line_item_lookup {
+        let combo = (raw.terminal_combo_verbose)
+            .get(lookup.terminal_combo_index)
+            .ok_or_else(|| anyhow!("no terminal combo {}", lookup.terminal_combo_index))?;
+        let items = (raw.line_items)
+            .get(lookup.line_item_index)
+            .ok_or_else(|| anyhow!("no line items {}", lookup.line_item_index))?;
+        let crossing = fares::Crossing {
+            collection: combo
+                .collection_description
+                .as_deref()
+                .map_or_else(String::new, text),
+            items: items
+                .iter()
+                .filter(|i| !i.direction_independent)
+                .map(|i| FareItem {
+                    id: i.fare_line_item_id,
+                    name: text(&i.fare_line_item),
+                    category: text(&i.category),
+                    cents: (i.amount * 100.0).round().max(0.0) as u32,
+                })
+                .collect(),
+        };
+        let pair = (combo.departing_terminal_id, combo.arriving_terminal_id);
+        table.insert(pair, crossing);
+    }
+    Ok(table)
 }
 
 /// A cacheflushdate answer: a JSON string holding a WSF date.

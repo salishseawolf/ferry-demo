@@ -72,12 +72,34 @@ example OSRM in a container on a Washington extract).
 
 ### 3. Fares
 
-- Poll WSF's fares API (fare line items per terminal pair, trip date, one
-  way or round trip) per fare season; refresh when its flush date moves.
-- Inputs: vehicle class (default a standard car under 22 ft, driver
-  included) and extra passengers by category.
-- Use WSF's own round-trip pricing rather than modeling where fares are
-  collected.
+Done 2026-12-09 (`crates/server/src/fares.rs`):
+
+- The fares API answers without the access code, though the server sends
+  it as for every WSF request.
+- One `farelineitemsverbose/{date}` answer (about 200 KB) holds every
+  terminal pair's fares for a date. Rather than fetch every date to the last
+  published (about 100 days), dates a week apart are sampled and each change
+  between samples narrowed to its day: about 16 requests when nothing
+  changes. A change undone within a week between samples would be missed.
+  Kept in memory, loaded at start, and again when the last published date
+  moves or the fares flush date does (at most every 6 hours).
+- WSF collects each fare on one side of a crossing only (the other
+  direction's items are 0), and its round-trip fares are always the two
+  one-way fares added (checked on every pair and item, 2026-12-09). So only
+  one-way fares are kept: a trip's fare is its legs' one-way fares added,
+  each by its own date, which also prices a round trip spanning a change
+  of season.
+- `/fares?from=&to=&date=` serves a pair's items (passes and multi-ride
+  cards left out) and a quote for the party: `vehicle` (`car` under 22 ft,
+  the default, `small_car` under 14 ft, `motorcycle`), `senior_driver`, and
+  `adults`, `seniors`, `youth` besides the driver. Longer vehicles
+  (length-based fares) aren't offered yet.
+- Between the San Juan islands WSF sells no passenger fares: passengers
+  ride free there. A missing vehicle fare, or a passenger fare missing
+  where others are sold, leaves the quote out rather than guessing.
+- The offline fake WSF serves the saved answer for 60 days, vehicle fares
+  up a quarter from 30 days ahead (`FAKE_WSF_FARE_DAYS`,
+  `FAKE_WSF_FARE_CHANGE_DAYS`).
 
 ### 4. Planner core (`crates/server/src/plan.rs`)
 

@@ -23,6 +23,7 @@ use tower_http::compression::CompressionLayer;
 use crate::advice;
 use crate::calendar;
 use crate::db;
+use crate::fares::{self, FareSeasons};
 use crate::live::{Feed, Published};
 use crate::stats;
 use crate::wsf::now_ms;
@@ -40,6 +41,8 @@ const LOADS_LIMIT: u32 = 5;
 const LOADS_MAX_LIMIT: u32 = 50;
 /// Schedules are checked for changes every 10 minutes.
 const SCHEDULE_MAX_AGE_S: u32 = 600;
+/// Fares change by the season.
+const FARES_MAX_AGE_S: u32 = 3600;
 /// Boat positions are fetched every 10 s and retried within the minute: an
 /// answer older than this means recording has stopped.
 const RECORDING_MAX_AGE_S: i64 = 120;
@@ -93,6 +96,8 @@ pub struct AppState {
     /// Each terminal's arrival advice as last published, by WSF id, and
     /// when it's next due (epoch ms).
     advice: RwLock<Option<(Arc<AdviceDocs>, i64)>>,
+    /// WSF's fares, by season, once loaded.
+    fares: RwLock<Option<Arc<FareSeasons>>>,
     /// Each live feed's latest document, by `Feed::index`.
     live: [RwLock<Option<Arc<Published>>>; 3],
     /// Whether the database answered at the last check.
@@ -163,6 +168,15 @@ impl AppState {
         *self.advice.write().unwrap() = Some((Arc::new(docs), next_ms));
     }
 
+    pub fn set_fares(&self, fares: FareSeasons) {
+        *self.fares.write().unwrap() = Some(Arc::new(fares));
+    }
+
+    /// WSF's fares, once loaded.
+    pub fn fares(&self) -> Option<Arc<FareSeasons>> {
+        self.fares.read().unwrap().clone()
+    }
+
     /// The published schedules, by route id, once loaded.
     pub fn route_schedules(&self) -> Option<Arc<HashMap<String, RouteSchedule>>> {
         self.schedule_data.read().unwrap().clone()
@@ -212,6 +226,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sailings", get(sailings))
         .route("/loads", get(loads))
         .route("/advice", get(advice))
+        .route("/fares", get(fares))
         .route("/stats/advice", get(advice_check))
         .route("/stats/loads", get(load_stats))
         .route("/live", get(live_all))
@@ -334,6 +349,47 @@ async fn advice(
             "not_found",
             &format!("No sailings from terminal {terminal} published"),
         ),
+    }
+}
+
+/// `/fares?from=…&to=…&date=…`: the fares from one terminal to another
+/// on a trip date (today by default), and what the party pays (see
+/// `fares::parse_party`).
+async fn fares(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let terminal = |name| params.get(name).and_then(|t| t.parse::<u32>().ok());
+    let (Some(from), Some(to)) = (terminal("from"), terminal("to")) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Give two terminals by their WSF ids, as ?from=…&to=…",
+        );
+    };
+    let now = now_ms();
+    let date = match params.get("date") {
+        None => calendar::pacific_date(now),
+        Some(date) if calendar::is_date(date) => date.clone(),
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Give the date as ?date=2026-12-24",
+            );
+        }
+    };
+    let party = match fares::parse_party(&params) {
+        Ok(party) => party,
+        Err(why) => return error(StatusCode::BAD_REQUEST, "bad_request", &why),
+    };
+    let Some(held) = state.fares() else {
+        return serve(None, 1, &headers);
+    };
+    match held.fares(from, to, &date, party, calendar::pacific_day(now)) {
+        Ok(found) => serve(Some(Doc::json(&found)), FARES_MAX_AGE_S, &headers),
+        Err(why) => error(StatusCode::NOT_FOUND, why.code, &why.message),
     }
 }
 
