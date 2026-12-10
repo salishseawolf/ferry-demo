@@ -3,6 +3,7 @@
 //! panels work all the same, with a list of the boats in its place
 //! (`no_map`).
 
+mod airport;
 mod bake;
 mod debug;
 mod dom;
@@ -19,7 +20,9 @@ mod no_map;
 mod notes;
 mod picking;
 mod setup;
+mod sharing;
 mod sheet;
+mod terminal_fields;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -49,12 +52,12 @@ use crate::trip::{self, TripForm};
 use crate::view::{LAYER_CELLS, LAYER_FERRIES, STYLE_CARTOGRAPHIC, STYLE_HYPSOMETRIC};
 use ferry_model::api::{
     AdviceCheck, LiveNotices, LiveSailings, LiveVessels, Network, Plan, RouteSailings,
-    RouteSchedule, Vessels,
+    RouteSchedule, SEATAC, SEATAC_NAME, Vessels,
 };
 use glam::DVec3;
 
 use debug::Perf;
-use dom::{clock, date_clock, now_ms, page_hidden, request_frame, show_error};
+use dom::{clock, date_clock, now_ms, page_hidden, request_frame, show_error, trip_date};
 use fetches::{Fetches, FinderDocs};
 use fit::Flight;
 use gestures::{Glide, Press};
@@ -145,6 +148,10 @@ const NOTE_UP_FRACTION: f64 = 0.55;
 const FLIGHT_MS: f64 = 700.0;
 const FIT_SHARE: f64 = 0.9;
 const FIT_ITERATIONS: usize = 12;
+/// How soon to ask again for a plan the server's still loading for.
+const NOT_READY_RETRY_MS: f64 = 3_000.0;
+/// Credit for the trip planner's drive times between terminals.
+const DRIVES_CREDIT: &str = "Drive times © OpenStreetMap contributors (ODbL)";
 /// Ferry routes: faint dashed ink, `ROUTE_DASH_PX` CSS px per dash and gap.
 const ROUTE_ALPHA: f32 = 0.45;
 const ROUTE_WIDTH: f32 = 0.75;
@@ -283,6 +290,9 @@ struct App {
     plans: Fetches<Plan>,
     /// Whether the finder is planning a trip rather than searching.
     planning: bool,
+    /// The plan (by address) the Plan button last asked for: shown while
+    /// the choices are still those.
+    planned: Option<String>,
     /// The plan (by address) the map last flew to the way to go of: one
     /// arriving for other choices is flown to once.
     trip_flown: Option<String>,
@@ -296,6 +306,8 @@ struct App {
     /// Each notice dot's slot last frame, which it keeps while it can.
     dot_slots: HashMap<String, usize>,
     notes: Notes,
+    /// SeaTac's icon over the map (web/airport.rs).
+    airport_icon: Element,
     /// The route network from the server: each leg's line as drawn, the
     /// legs between terminals, and the routes riders know (with their ids,
     /// alongside), which group the legs.
@@ -529,12 +541,17 @@ impl App {
             })
             .collect();
         self.docs.route_ids = network.routes.iter().map(|r| r.id.clone()).collect();
-        let credits = network.attribution.join(" · ");
-        self.credits.set_inner_html(&if credits.is_empty() {
-            self.credits_base.clone()
-        } else {
-            format!("{} · {}", self.credits_base, html_escape(&credits))
-        });
+        // The trip planner's drive times are routed over OpenStreetMap
+        // too (crates/server/data/drives.json).
+        let credits = (network.attribution.iter().map(String::as_str))
+            .chain([DRIVES_CREDIT])
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.credits.set_inner_html(&format!(
+            "{} · {}",
+            self.credits_base,
+            html_escape(&credits)
+        ));
         log::info!(
             "route network: {} terminals, {} legs, {} routes",
             self.terminals.list.len(),
@@ -542,6 +559,12 @@ impl App {
             self.service_routes.len()
         );
         self.read_live();
+        // A trip opened before the terminals came (a shared link): named
+        // now, its choices too.
+        if self.planning {
+            self.show_trip();
+            self.show_selection_info();
+        }
     }
 
     /// Reads the live documents again into boats and sailings, with the
@@ -604,10 +627,19 @@ impl App {
         if fresh.contains(&true) {
             self.finder_stale = true;
         }
+        // A plan the server is still loading the schedules for: asked
+        // again every few seconds while it's the one shown.
+        if self.planning
+            && self.is_planned()
+            && let Some(url) = self.planned.clone()
+        {
+            self.plans
+                .retry_not_ready(&url, url.clone(), NOT_READY_RETRY_MS);
+        }
         // A trip's plan, newly here: fly to its way to go.
         if self.planning
-            && let Some(url) = self.trip_form.url()
-            && self.plans.get(&url).is_some()
+            && self.trip_plan().is_some()
+            && let Some(url) = self.planned.clone()
             && self.trip_flown.as_ref() != Some(&url)
         {
             self.trip_flown = Some(url);
@@ -769,8 +801,9 @@ impl App {
                 let url = format!("api/v1/loads?vessel={id}");
                 self.docs.vessel_loads.want(&id.to_string(), url);
             }
+            // Planned only once the Plan button asks, for the choices then.
             Target::Trip => {
-                if let Some(url) = self.trip_form.url() {
+                if let Some(url) = self.planned.clone().filter(|_| self.is_planned()) {
                     self.plans.want(&url, url.clone());
                 }
             }
@@ -790,14 +823,10 @@ impl App {
         let mut info = scope.info(target);
         if target == Target::Trip {
             let name = |id: u32| self.terminal_name(id);
-            let plan = match self.trip_form.url() {
-                Some(url) => self.plans.loaded(&url),
-                None => finder::Loaded::Missing,
-            };
-            let mut terminals: Vec<(u32, String)> = (self.terminals.list.iter())
-                .map(|t| (t.id, t.name.clone()))
-                .collect();
-            terminals.sort_by(|a, b| a.1.cmp(&b.1));
+            let plan = (self.planned.as_ref())
+                .filter(|_| self.is_planned())
+                .map(|url| self.plans.loaded(url));
+            let terminals = self.trip_terminals();
             // "Dec 10, 3:50 PM" up to its time.
             let day = |ms: f64| {
                 let when = date_clock(ms);
@@ -808,8 +837,19 @@ impl App {
                 clock: &clock,
                 day: &day,
             };
+            let known = trip::Known {
+                terminals,
+                today: Some(trip_date()),
+                // The last day published, as the last plan had it.
+                published_thru: (self.planned.as_ref())
+                    .and_then(|url| self.plans.get(url))
+                    .and_then(|p| p.published_thru.clone()),
+                why_missing: (self.planned.as_ref())
+                    .and_then(|url| self.plans.error(url))
+                    .map(str::to_string),
+            };
             let chosen = self.trip_chosen;
-            info.plan = Some(trip::view(&self.trip_form, terminals, chosen, plan, &words));
+            info.plan = Some(trip::view(&self.trip_form, known, chosen, plan, &words));
         }
         let older = self.older.as_ref().map(|view| {
             let (pages, loading) = self.older_pages(view);
@@ -951,13 +991,22 @@ impl App {
     }
 
     fn terminal_name(&self, id: u32) -> String {
+        if id == SEATAC {
+            return SEATAC_NAME.to_string();
+        }
         let t = self.terminals.list.iter().find(|t| t.id == id);
         t.map_or_else(|| format!("Terminal {id}"), |t| t.name.clone())
     }
 
     /// The plan fetched for the trip as its choices stand.
     fn trip_plan(&self) -> Option<&Plan> {
-        self.plans.get(&self.trip_form.url()?)
+        self.plans
+            .get(self.planned.as_ref().filter(|_| self.is_planned())?)
+    }
+
+    /// Whether the Plan button has asked for the choices as they stand.
+    fn is_planned(&self) -> bool {
+        self.planned.is_some() && self.planned == self.trip_form.url()
     }
 
     /// Switches the finder between searching by name and planning a trip
@@ -993,7 +1042,18 @@ impl App {
     /// One of a trip's choices changed in its details (`data-plan`), or a
     /// button there was pressed (`data-plan-action`).
     fn trip_field(&mut self, name: &str, value: &str) {
-        if self.trip_form.set(name, value) {
+        if name == "plan" {
+            // The Plan button: the ways to go for the choices as they
+            // stand, asked again at once if the last asking failed.
+            self.planned = self.trip_form.url();
+            if let Some(url) = &self.planned {
+                self.plans.forget_failed(url);
+            }
+            self.trip_chosen = 0;
+            self.trip_flown = None;
+            self.redraw = true;
+            self.show_selection_info();
+        } else if self.trip_form.set(name, value) {
             self.trip_changed();
         }
     }

@@ -11,6 +11,7 @@ use crate::renderer::pixel_ratio;
 use crate::scene::{Marker, MarkerKind, Scene};
 use crate::terminals::symbol_scale;
 use crate::view::LAYER_FERRIES;
+use ferry_model::api::{SEATAC, SEATAC_NAME};
 use glam::DVec3;
 
 use super::dom::{clock, date_clock, set_text};
@@ -68,6 +69,7 @@ impl App {
                 .toggle_with_force("pickable", false);
             self.labels.place(&[], &[], &[]);
             self.notes.place(&[], (0.0, 0.0));
+            self.place_airport(None, (0.0, 0.0), false, false);
             return;
         }
         let now = js_sys::Date::now();
@@ -362,6 +364,11 @@ impl App {
             .map(|&(i, p, s)| hull_box(&vessels[i], p, s))
             .chain(slips.iter().map(|&(i, p, slip)| anchor_box(i, p, slip)))
             .collect();
+        // SeaTac's icon, with the terminals: lit on a trip there.
+        let airport_lit = lit.terminals.contains(&SEATAC);
+        let airport_faded = dim(airport_lit) < 1.0;
+        let airport = self.place_airport(Some(anchor_px), (w, h), airport_faded, airport_lit);
+        obstacles.extend(airport);
 
         // Names once zoomed in enough for them to sit beside their symbols
         // (placement), preferring the side away from `from` if given: a
@@ -379,6 +386,18 @@ impl App {
         let rank = |is_lit: bool, kind: u8| if any_lit && is_lit { 0 } else { kind };
         let mut named = Vec::new();
         if m_per_px <= TERMINAL_LABEL_MAX_M_PER_PX {
+            if let Some(symbol) = airport {
+                named.push(Label {
+                    key: "airport".into(),
+                    text: SEATAC_NAME.into(),
+                    symbol,
+                    prefer: Side::Right,
+                    rank: rank(airport_lit, 1),
+                    class: "terminal",
+                    dim: airport_faded,
+                    lit: airport_lit,
+                });
+            }
             for &(i, p, slip) in &slips {
                 let t = &terminals.list[i];
                 let water = terminals.facing_deg(t).and_then(|deg| {

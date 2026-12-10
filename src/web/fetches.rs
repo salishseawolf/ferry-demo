@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::finder::{Fetched, Loaded};
 use crate::live::{Update, get_json};
 use ferry_model::api::{
-    CrossingStats, LoadStats, RouteSailings, RouteSchedule, TerminalAdvice, VesselLoads,
+    CrossingStats, LoadStats, NOT_READY, RouteSailings, RouteSchedule, TerminalAdvice, VesselLoads,
 };
 use serde::de::DeserializeOwned;
 
@@ -77,6 +77,34 @@ impl<T: DeserializeOwned + 'static> Fetches<T> {
             fresh = true;
         }
         fresh
+    }
+
+    /// Drops `key`'s answer if it was a failure, so it's asked for again
+    /// when next wanted.
+    pub(super) fn forget_failed(&mut self, key: &str) {
+        if self.got.get(key).is_some_and(|(got, _)| got.is_err()) {
+            self.got.remove(key);
+        }
+    }
+
+    /// Why `key`'s fetch failed, if it did: the server's message.
+    pub(super) fn error(&self, key: &str) -> Option<&str> {
+        let (got, _) = self.got.get(key)?;
+        let e = got.as_ref().err()?;
+        // "url: why", from get_json.
+        Some(e.split_once(": ").map_or(e.as_str(), |(_, why)| why))
+    }
+
+    /// Asks for `key` again at `url` if it failed with the server's
+    /// "still loading" at least `wait_ms` ago.
+    pub(super) fn retry_not_ready(&mut self, key: &str, url: String, wait_ms: f64) {
+        let due = self.got.get(key).is_some_and(|(got, at)| {
+            matches!(got, Err(e) if e.ends_with(NOT_READY)) && now_ms() - at >= wait_ms
+        });
+        if due {
+            self.got.remove(key);
+            self.want(key, url);
+        }
     }
 
     pub(super) fn get(&self, key: &str) -> Option<&T> {

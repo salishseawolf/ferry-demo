@@ -555,6 +555,10 @@ pub struct Plan {
     /// When the car can be at the first terminal: the first sailing is
     /// one it can be in line for by then.
     pub ready_ms: i64,
+    /// When to be at the destination by, if asked: every way there lands
+    /// by then, the last to leave first offered.
+    #[serde(default)]
+    pub arrive_by_ms: Option<i64>,
     pub mode: Mode,
     pub party: Party,
     /// Where to call on the way, in order.
@@ -612,8 +616,18 @@ pub struct PlanOption {
 pub struct PlanTrip {
     /// When to be at the first terminal.
     pub arrive_by_ms: i64,
+    /// The first boat's departure.
     pub departs_ms: i64,
+    /// At the end: off the last boat, or at the place driven to after it.
     pub arrives_ms: i64,
+    /// From a place (SeaTac) to the first terminal, to be there by
+    /// `arrive_by_ms`; its `from` is the place.
+    #[serde(default)]
+    pub start_drive: Option<PlanDrive>,
+    /// From the last terminal to a place, arriving at `arrives_ms`; its
+    /// `from` is the terminal.
+    #[serde(default)]
+    pub end_drive: Option<PlanDrive>,
     /// Time ashore between boats.
     pub wait_ms: i64,
     pub miss_chance: Option<f64>,
@@ -658,7 +672,42 @@ pub struct PlanConnection {
     pub few_observations: bool,
     /// The next boat the same way, if this one's missed.
     pub next_departs_ms: Option<i64>,
+    /// A drive to `terminal` from where the incoming boat landed, if it
+    /// lands elsewhere.
+    #[serde(default)]
+    pub drive: Option<PlanDrive>,
 }
+
+/// A drive between boats, from one terminal to another, or between a
+/// terminal and a place (`SEATAC`) at a trip's end.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanDrive {
+    pub from: u32,
+    pub to: u32,
+    /// Padded for traffic, and the time to get from one line to the next.
+    pub ms: i64,
+    /// Padded for a busy time: weekday commutes, Friday afternoons,
+    /// weekend days, holidays.
+    pub rush: bool,
+}
+
+/// Where a trip may go that isn't a WSF terminal, by an id clear of
+/// theirs: SeaTac Airport, its departures drive. Only as a trip's end; the
+/// drives to and from it are in the server's drive table.
+pub const SEATAC: u32 = 1000;
+pub const SEATAC_NAME: &str = "SeaTac Airport";
+/// Where it is, degrees east and north: the departures drive, as the
+/// drive table routes to (tools/drives/table.py).
+pub const SEATAC_LON_LAT: (f64, f64) = (-122.3015, 47.4436);
+
+/// Whether `id` is a place (`SEATAC`) rather than a WSF terminal.
+pub fn is_place(id: u32) -> bool {
+    id >= SEATAC
+}
+
+/// The message of a 503 `not_ready`: a document the server hasn't loaded
+/// yet, worth asking for again in a few seconds.
+pub const NOT_READY: &str = "Still loading; try again shortly";
 
 /// The body of every error response, with a matching HTTP status.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

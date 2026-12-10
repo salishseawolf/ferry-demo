@@ -377,7 +377,11 @@ fn days_ahead(now_ms: i64, thru: Option<&str>) -> Vec<String> {
 }
 
 /// Fetches the days beyond the next and publishes each, keeping what's
-/// held of a day that doesn't come through whole.
+/// held of a day that doesn't come through whole. Published as it goes
+/// (each of the first `LOOK_AHEAD_DAYS`, then every so many), not only
+/// at the end: fetching a hundred-odd days takes minutes, and after a
+/// restart nothing past tomorrow could be planned until the last came in.
+/// Days not fetched again yet keep what's held meanwhile.
 async fn look_ahead(pool: &PgPool, wsf: &Wsf, state: &AppState, now_ms: i64, thru: Option<&str>) {
     let ours = match db::route_terminals(pool).await {
         Ok(ours) if !ours.is_empty() => ours,
@@ -388,13 +392,25 @@ async fn look_ahead(pool: &PgPool, wsf: &Wsf, state: &AppState, now_ms: i64, thr
         }
     };
     let held = state.schedules_ahead();
+    let dates = days_ahead(now_ms, thru);
+    let every = LOOK_AHEAD_DAYS as usize;
     let mut ahead = BTreeMap::new();
-    for date in days_ahead(now_ms, thru) {
-        let answers = fetch_day(pool, wsf, &date).await;
-        let held = held.as_ref().and_then(|h| h.get(&date));
-        let routes = assemble(&ours, vec![(date.clone(), answers)], held);
+    for (i, date) in dates.iter().enumerate() {
+        let answers = fetch_day(pool, wsf, date).await;
+        let held_day = held.as_ref().and_then(|h| h.get(date));
+        let routes = assemble(&ours, vec![(date.clone(), answers)], held_day);
         if routes.values().any(|s| !s.days.is_empty()) {
-            ahead.insert(date, routes);
+            ahead.insert(date.clone(), routes);
+        }
+        let done = i + 1;
+        if done < dates.len() && (done <= every || done % every == 0) {
+            let mut so_far = ahead.clone();
+            for date in &dates[done..] {
+                if let Some(routes) = held.as_ref().and_then(|h| h.get(date)) {
+                    so_far.insert(date.clone(), routes.clone());
+                }
+            }
+            state.set_schedules_ahead(so_far);
         }
         tokio::time::sleep(LOOK_AHEAD_PAUSE).await;
     }

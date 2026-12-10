@@ -15,6 +15,7 @@ mod advice;
 mod calendar;
 mod config;
 mod db;
+mod drives;
 mod fares;
 mod history;
 mod http;

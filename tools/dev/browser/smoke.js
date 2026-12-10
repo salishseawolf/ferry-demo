@@ -4,9 +4,10 @@
 // finder finds a boat, Kingston's timetable has sailings, arrival
 // advice and a next sailing, and Edmonds / Kingston's schedule opens for a
 // day picked ahead, and planning a trip offers ways to go, with a stop on
-// the way, and there and back. Then again without WebGPU: the flat map,
-// over the baked basemap if there is one (`mise run tiles:basemap`), and
-// a note offering it back when WebGPU is asked for in the debug panel; and
+// the way, there and back, arriving by a time, with a drive between
+// boats, to and from SeaTac, and shared by link. Then again without
+// WebGPU: the flat map, over the baked basemap if there is one (`mise run
+// tiles:basemap`), and a note offering it back when WebGPU is asked for in the debug panel; and
 // without a 2D canvas either: the boats listed by route in the map's
 // place, a click on one bringing it up in the finder. With a map, its
 // momentum, and on phones touch too (touch.js). Exits non-zero if
@@ -122,8 +123,8 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       await wait(300);
       check(`${size}: and back`, await page.$eval("#finder-page", (p) => p.hidden));
     }
-    // Planning a trip: the route button, where from and to, ways to go for
-    // tomorrow, one chosen, a stop with a stay on the way, and a round
+    // Planning a trip: the route button, where from and to, nothing until
+    // Plan is pressed, ways to go for tomorrow, one chosen, a stop with a stay on the way, and a round
     // trip; then back to searching.
     await page.click("#mode-plan");
     await wait(500);
@@ -144,23 +145,39 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return value;
     }, name, value);
+    // A terminal field, typed into (fuzzily) and its best match taken
+    // with Enter, as a person would.
+    const pick = async (name, typed) => {
+      await page.click(`#finder-list .hit.selected [data-pick="${name}"]`);
+      await page.keyboard.type(typed);
+      await wait(150);
+      await page.keyboard.press("Enter");
+    };
     const press = (action) => page.evaluate((action) =>
       document.querySelector(`#finder-list .hit.selected [data-plan-action="${action}"]`)?.click(), action);
     const options = () => page.evaluate(() => [...document.querySelectorAll("#finder-list .hit.selected .plan-option")].map((o) => ({
       chosen: o.classList.contains("chosen"),
       ferries: o.querySelectorAll(".steps .ferry").length,
       stops: o.querySelectorAll(".steps .stop").length,
+      drives: o.querySelectorAll(".steps .drive").length,
+      airport: [...o.querySelectorAll(".steps .drive")].some((d) => /Drive to SeaTac Airport/.test(d.textContent)),
+      fromAirport: [...o.querySelectorAll(".steps .start")].some((d) => /Leave SeaTac Airport/.test(d.textContent)),
       stay: !!o.querySelector(".stay"),
       when: o.querySelector(".when")?.textContent,
     })));
     // Fauntleroy to Vashon Island.
-    await field("from", "9");
+    await pick("from", "fntlry");
     await wait(300);
-    await field("to", "22");
+    await pick("to", "vashon");
     await wait(300);
     const title = await page.$eval("#finder-list .hit.selected .name", (n) => n.textContent);
     check(`${size}: from and to name the trip`, title === "Fauntleroy → Vashon Island", title);
     const tomorrow = await field("date", "+1");
+    await wait(500);
+    // Nothing's planned until the Plan button is pressed.
+    const waiting = await options();
+    check(`${size}: nothing planned before Plan`, waiting.length === 0, `${waiting.length} ways`);
+    await press("plan");
     await wait(2500);
     let ways = await options();
     check(`${size}: ways to go tomorrow`, ways.length > 0 && ways[0].chosen && ways[0].ferries > 0, `${tomorrow}: ${ways.map((w) => w.when).join(", ")}`);
@@ -169,22 +186,107 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       await wait(500);
       ways = await options();
       check(`${size}: another way chosen`, ways[1].chosen && !ways[0].chosen);
+      // Shared by link: copied and in the address bar; opened afresh, the
+      // same plan, the same way chosen.
+      await press("share");
+      await wait(300);
+      const hash = await page.evaluate(() => location.hash);
+      check(`${size}: a link to the plan`, /^#trip\?from=9&to=22&date=[\d-]+&plan=1&way=1$/.test(hash), hash);
+      const shared = await open({ phone, webgpu, canvas2d, fragment: hash });
+      await wait(3000);
+      const opened = await shared.page.evaluate(() => ({
+        title: document.querySelector("#finder-list .hit.selected .name")?.textContent,
+        chosen: [...document.querySelectorAll("#finder-list .hit.selected .plan-option")].findIndex((o) => o.classList.contains("chosen")),
+      }));
+      check(`${size}: the link opens the plan`, opened.title === "Fauntleroy → Vashon Island" && opened.chosen === 1, JSON.stringify(opened));
+      check(`${size}: no page errors opening it`, shared.errors.length === 0, shared.errors.slice(0, 2).join(" | "));
+      await shared.browser.close();
     }
+    // At Vashon by 10 AM: every way lands by then.
+    await field("arrive_by", "10:00");
+    await press("plan");
+    await wait(2500);
+    ways = await options();
+    const minutes = (clock) => {
+      const [, h, m, pm] = clock.match(/(\d+):(\d+)\s*(AM|PM)/);
+      return ((+h % 12) + (pm === "PM" ? 12 : 0)) * 60 + +m;
+    };
+    const lands = ways.map((w) => minutes(w.when.split("→")[1]));
+    check(`${size}: arriving by a time`, ways.length > 0 && lands.every((m) => m <= 600), ways.map((w) => w.when).join(", "));
+    await field("arrive_by", "");
     // An hour at Southworth on the way.
     await press("add_stop");
     await wait(300);
-    await field("stop:0", "20");
+    await pick("stop:0", "south");
     await wait(300);
     await field("stay:0", "60");
+    await wait(300);
+    await press("plan");
     await wait(2500);
     ways = await options();
     check(`${size}: a stop on the way`, ways.length > 0 && ways.every((w) => w.stops === 1), `${ways.length} ways, ${ways.map((w) => w.when).join(", ")}`);
     await press("remove_stop:0");
     await wait(300);
     await field("return", "stay");
+    await wait(300);
+    await press("plan");
     await wait(2500);
     ways = await options();
     check(`${size}: there and back`, ways.length > 0 && ways.every((w) => w.stay), `${ways.length} round trips`);
+    // Kingston to Vashon Island: Edmonds' boat, a drive to Fauntleroy,
+    // then Vashon's boat.
+    await field("return", "one_way");
+    await pick("from", "kngs");
+    await wait(300);
+    // Escape puts back what was chosen.
+    await page.click(`#finder-list .hit.selected [data-pick="to"]`);
+    await page.keyboard.type("edm");
+    await page.keyboard.press("Escape");
+    const kept = await page.$eval(`#finder-list .hit.selected [data-pick="to"]`, (e) => e.value);
+    check(`${size}: Escape keeps the terminal chosen`, kept === "Vashon Island", kept);
+    await page.keyboard.press("Tab");
+    await wait(300);
+    await press("plan");
+    await wait(2500);
+    ways = await options();
+    check(`${size}: a drive between boats`, ways.length > 0 && ways.every((w) => w.drives === 1), `${ways.length} ways, ${ways.map((w) => w.when).join(", ")}`);
+    // Vashon Island to SeaTac: Fauntleroy's boat, then the drive; and a
+    // drop-off there, straight back.
+    await pick("from", "vashon");
+    await wait(300);
+    await press("to_airport");
+    await wait(300);
+    const toAirport = await page.$eval("#finder-list .hit.selected .name", (n) => n.textContent);
+    await press("plan");
+    await wait(2500);
+    ways = await options();
+    check(`${size}: to the airport`, toAirport === "Vashon Island → SeaTac Airport" && ways.length > 0 && ways.every((w) => w.airport), `${toAirport}: ${ways.map((w) => w.when).join(", ")}`);
+    if (canvas2d) {
+      await wait(1500);
+      const icon = await page.evaluate(() => {
+        const el = document.getElementById("airport");
+        const r = el.getBoundingClientRect();
+        return { shown: !el.hidden && r.width > 0, lit: el.classList.contains("lit"), x: r.x, y: r.y };
+      });
+      check(`${size}: SeaTac's icon, lit`, icon.shown && icon.lit, JSON.stringify(icon));
+    }
+    await field("return", "straight");
+    await wait(300);
+    await press("plan");
+    await wait(2500);
+    ways = await options();
+    check(`${size}: a drop-off at the airport`, ways.length > 0 && ways.every((w) => w.stay && w.fromAirport), `${ways.length} round trips`);
+    await field("return", "one_way");
+    // And from SeaTac to Vashon Island: the drive to Fauntleroy first.
+    await press("swap");
+    await wait(300);
+    const fromAirport = await page.$eval("#finder-list .hit.selected .name", (n) => n.textContent);
+    await press("plan");
+    await wait(2500);
+    ways = await options();
+    check(`${size}: from the airport`, fromAirport === "SeaTac Airport → Vashon Island" && ways.length > 0 && ways.every((w) => w.fromAirport), `${fromAirport}: ${ways.map((w) => w.when).join(", ")}`);
+    await press("from_terminal");
+    await wait(300);
     await page.click("#mode-plan");
     await wait(500);
     const searching = await page.evaluate(() => !document.getElementById("finder").classList.contains("planning") && getComputedStyle(document.querySelector("#finder .field")).display !== "none");

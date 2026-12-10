@@ -62,6 +62,7 @@ pub fn html(
             )
         );
         out += &symbol(&notice(&ink, &paper), "Notice from WSF: hover or click");
+        out += &symbol(&airport(&ink, &paper), "SeaTac Airport, for trips there");
         let _ = write!(
             out,
             "<p>{}</p><p>Boats and terminals are drawn to scale with the \
@@ -221,6 +222,17 @@ fn anchor(ink: &str) -> String {
     )
 }
 
+/// SeaTac's icon, as web/airport.rs places it over the map (#airport in
+/// index.html), at half its 24-unit size.
+fn airport(ink: &str, paper: &str) -> String {
+    format!(
+        "<g transform=\"translate(7 1) scale(0.5)\"><circle cx=\"12\" cy=\"12\" r=\"11\" \
+         fill=\"{paper}\" stroke=\"{ink}\" stroke-width=\"1.6\"/><path fill=\"{ink}\" \
+         transform=\"rotate(45 12 12)\" d=\"M12 3.5c.7 0 1.2.6 1.2 1.4v4.6l6 3.7v1.6l-6-1.8v3.6\
+         l1.7 1.3v1.3L12 18.4l-2.9.8v-1.3l1.7-1.3V13l-6 1.8v-1.6l6-3.7V4.9c0-.8.5-1.4 1.2-1.4z\"/></g>"
+    )
+}
+
 /// A notice dot, as web/notes.rs places it over the map (#notes in index.html).
 fn notice(ink: &str, paper: &str) -> String {
     format!(
@@ -285,6 +297,7 @@ mod tests {
         assert!(ferries.contains("Ferry route (OpenStreetMap)"));
         assert!(ferries.contains("Nearly full: 10 cars or fewer"));
         assert!(ferries.contains("Notice from WSF"));
+        assert!(ferries.contains("SeaTac Airport"));
         assert!(ferries.contains("Unavailable: &lt;HTTP 502&gt;"));
     }
 

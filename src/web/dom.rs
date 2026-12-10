@@ -70,6 +70,18 @@ pub(super) fn clock(epoch_ms: f64) -> String {
         .into()
 }
 
+/// Today's trip day on the ferries' clock (`2026-12-24`): WSF's day runs
+/// from 3 AM.
+pub(super) fn trip_date() -> String {
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"timeZone".into(), &FERRY_TIME_ZONE.into());
+    let three_hours_ago = js_sys::Date::now() - 3.0 * 3_600_000.0;
+    // Canada writes dates as 2026-12-24.
+    js_sys::Date::new(&JsValue::from_f64(three_hours_ago))
+        .to_locale_date_string("en-CA", &options)
+        .into()
+}
+
 /// A date and time on the ferries' clock, e.g. "Oct 29, 11:31 AM".
 pub(super) fn date_clock(epoch_ms: f64) -> String {
     let options = js_sys::Object::new();
@@ -122,6 +134,27 @@ pub(super) fn listen<E: JsCast + 'static>(
     let app = app.clone();
     let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
         handler(&mut app.borrow_mut(), e.unchecked_into());
+    });
+    target
+        .add_event_listener_with_callback(event, closure.as_ref().unchecked_ref())
+        .expect("addEventListener");
+    closure.forget();
+}
+
+/// As `listen`, but skipped while the app is already handling another
+/// event: for events the browser may fire from inside a handler (a focused
+/// field's focusout, as the field is replaced).
+pub(super) fn listen_if_free<E: JsCast + 'static>(
+    target: &web_sys::EventTarget,
+    event: &str,
+    app: &Rc<RefCell<App>>,
+    handler: impl Fn(&mut App, E) + 'static,
+) {
+    let app = app.clone();
+    let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+        if let Ok(mut app) = app.try_borrow_mut() {
+            handler(&mut app, e.unchecked_into());
+        }
     });
     target
         .add_event_listener_with_callback(event, closure.as_ref().unchecked_ref())

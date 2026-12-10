@@ -1390,7 +1390,7 @@ fn spaces(s: &crate::terminals::Sailing) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use dom::{Finder, Sheet};
+pub use dom::{Finder, Sheet, hide_picks, show_picks, shown_picks};
 
 #[cfg(target_arch = "wasm32")]
 mod dom {
@@ -1400,13 +1400,86 @@ mod dom {
     use wasm_bindgen::JsCast;
     use web_sys::{Document, Element, HtmlInputElement};
 
-    use crate::trip::{
-        MAX_PASSENGERS, MAX_STAY_HOURS, MAX_STOPS, PlanView, Return, STOP_STAYS, Step, StepKind,
-    };
+    use ferry_model::api::SEATAC_NAME;
+
+    use crate::trip::{MAX_PASSENGERS, MAX_STOPS, PlanView, Return, STOP_STAYS, Step, StepKind};
 
     use super::{
         DayChoice, Entry, Info, OutcomeKind, Page, PageBody, Timetable, TimetableRow, Urgency, When,
     };
+
+    /// Shows a terminal field's suggestions under it, `active` marked as the
+    /// one Enter picks.
+    pub fn show_picks(input: &Element, terminals: &[&(u32, String)], active: Option<usize>) {
+        let Some(list) = picks_of(input) else {
+            return;
+        };
+        let Some(document) = input.owner_document() else {
+            return;
+        };
+        list.set_inner_html("");
+        let list_id = list.id();
+        for (i, (id, name)) in terminals.iter().enumerate() {
+            let class = if active == Some(i) { "active" } else { "" };
+            let item = add(&document, &list, "li", class, name.trim());
+            let _ = item.set_attribute("id", &format!("{list_id}-{i}"));
+            let _ = item.set_attribute("role", "option");
+            let _ = item.set_attribute("data-pick-terminal", &id.to_string());
+            let _ = item.set_attribute("aria-selected", &(active == Some(i)).to_string());
+        }
+        match active {
+            Some(i) => {
+                let _ = input.set_attribute("aria-activedescendant", &format!("{list_id}-{i}"));
+                if let Some(item) = list.children().item(i as u32) {
+                    item.scroll_into_view_with_bool(false);
+                }
+            }
+            None => {
+                let _ = input.remove_attribute("aria-activedescendant");
+            }
+        }
+        let open = !terminals.is_empty();
+        list.toggle_attribute_with_force("hidden", !open).ok();
+        let _ = input.set_attribute("aria-expanded", &open.to_string());
+    }
+
+    /// Hides a terminal field's suggestions.
+    pub fn hide_picks(input: &Element) {
+        if let Some(list) = picks_of(input) {
+            list.toggle_attribute_with_force("hidden", true).ok();
+        }
+        let _ = input.set_attribute("aria-expanded", "false");
+        let _ = input.remove_attribute("aria-activedescendant");
+    }
+
+    /// A terminal field's suggestions as shown: each terminal, and which is
+    /// active; empty while hidden.
+    pub fn shown_picks(input: &Element) -> (Vec<u32>, Option<usize>) {
+        let Some(list) = picks_of(input).filter(|l| !l.has_attribute("hidden")) else {
+            return (Vec::new(), None);
+        };
+        let items = list.children();
+        let mut ids = Vec::new();
+        let mut active = None;
+        for i in 0..items.length() {
+            let Some(item) = items.item(i) else { continue };
+            if item.class_list().contains("active") {
+                active = Some(ids.len());
+            }
+            if let Some(id) = item
+                .get_attribute("data-pick-terminal")
+                .and_then(|t| t.parse().ok())
+            {
+                ids.push(id);
+            }
+        }
+        (ids, active)
+    }
+
+    fn picks_of(input: &Element) -> Option<Element> {
+        let id = input.get_attribute("aria-controls")?;
+        input.owner_document()?.get_element_by_id(&id)
+    }
 
     /// How much of the screen the matches take on a phone, where they're a
     /// sheet at the bottom (index.html): a peek at the selected one, half
@@ -2100,34 +2173,57 @@ mod dom {
                 set(&day, &[(name, bound)]);
             }
         }
-        let after = field("At the terminal from", "input", "after");
-        set(&after, &[("type", "time")]);
-        if let Some(clock) = &form.after {
-            set(&after, &[("value", clock)]);
-        }
         let back = field("Coming back", "select", "return");
         let chosen = match form.back {
             Return::OneWay => "one_way",
+            Return::Straight => "straight",
             Return::Stay(_) => "stay",
             Return::BackBy(_) => "back_by",
         };
         let choices = [
             ("one_way", "No, one way"),
+            ("straight", "Straight back"),
             ("stay", "After a stay of"),
             ("back_by", "Back by"),
         ];
         options(&back, &choices, chosen);
+        // When: at the start or at the destination, one or the other (see
+        // TripForm::set), side by side with "or" between.
+        let when = add(document, &fields, "div", "plan-when", "");
+        let time = |label: &str, name: &str, value: &Option<String>| {
+            let wrap = add(document, &when, "label", "", "");
+            add(document, &wrap, "span", "", label);
+            let el = add(document, &wrap, "input", "", "");
+            set(&el, &[("data-plan", name), ("type", "time")]);
+            if let Some(clock) = value {
+                set(&el, &[("value", clock)]);
+            }
+        };
+        let at_start = if form.from_airport {
+            "Leave the airport"
+        } else {
+            "Arrive at the start terminal"
+        };
+        time(at_start, "after", &form.after);
+        add(document, &when, "span", "or", "or");
+        let at_end = if form.to_airport {
+            "Arrive at the airport"
+        } else {
+            "Arrive at the destination terminal"
+        };
+        time(at_end, "arrive_by", &form.arrive_by);
         match &form.back {
-            Return::OneWay => {}
+            Return::OneWay | Return::Straight => {}
             Return::Stay(hours) => {
                 let el = field("Hours at least", "input", "stay_hours");
-                let max = MAX_STAY_HOURS.to_string();
+                let (least, most) = form.stay_hours_range();
+                let (min, max) = (least.to_string(), most.to_string());
                 let value = hours.to_string();
                 set(
                     &el,
                     &[
                         ("type", "number"),
-                        ("min", "1"),
+                        ("min", &min),
                         ("max", &max),
                         ("value", &value),
                     ],
@@ -2194,6 +2290,29 @@ mod dom {
                 ],
             );
         }
+        let actions = add(document, parent, "div", "plan-actions", "");
+        let go = add(document, &actions, "button", "plan-go", "Plan");
+        let _ = go.set_attribute("type", "button");
+        let _ = go.set_attribute("data-plan-action", "plan");
+        if !plan.can_plan {
+            let _ = go.set_attribute("disabled", "");
+        }
+        // A link to the plan, or to the choices so far (web/sharing.rs).
+        let share = add(document, &actions, "button", "plan-share copy-button", "");
+        let _ = share.set_attribute("type", "button");
+        let _ = share.set_attribute("data-plan-action", "share");
+        let what = if plan.planned { "plan" } else { "choices" };
+        add(
+            document,
+            &share,
+            "span",
+            "clip",
+            &format!("Copy link to {what}"),
+        );
+        add(document, &share, "span", "check", "Link copied");
+        if form.query().is_empty() {
+            let _ = share.set_attribute("disabled", "");
+        }
         if !plan.status.is_empty() {
             add(document, parent, "p", "plan-status", &plan.status);
         }
@@ -2226,20 +2345,35 @@ mod dom {
     fn add_route(document: &Document, parent: &Element, plan: &PlanView) {
         let form = &plan.form;
         let route = add(document, parent, "div", "plan-route", "");
+        // A terminal, typed with suggestions (see `show_picks`, and
+        // web/terminal_fields.rs for the typing).
         let pick = |parent: &Element, label: &str, name: &str, chosen: Option<u32>| {
-            let wrap = add(document, parent, "label", "end", "");
-            add(document, &wrap, "span", "", label);
-            let select = add(document, &wrap, "select", "", "");
-            let _ = select.set_attribute("data-plan", name);
-            let none = add(document, &select, "option", "", "Choose a terminal");
-            let _ = none.set_attribute("value", "");
-            for (id, name) in &plan.terminals {
-                let o = add(document, &select, "option", "", name);
-                let _ = o.set_attribute("value", &id.to_string());
-                if chosen == Some(*id) {
-                    let _ = o.set_attribute("selected", "");
-                }
+            let wrap = add(document, parent, "div", "end", "");
+            let field = add(document, &wrap, "label", "", "");
+            add(document, &field, "span", "", label);
+            let input = add(document, &field, "input", "", "");
+            let list_id = format!("picks-{name}");
+            let chosen = (plan.terminals.iter())
+                .find(|(id, _)| chosen == Some(*id))
+                .map_or("", |(_, name)| name.trim());
+            for (attr, value) in [
+                ("type", "text"),
+                ("data-pick", name),
+                ("value", chosen),
+                ("placeholder", "Type a terminal"),
+                ("autocomplete", "off"),
+                ("spellcheck", "false"),
+                ("role", "combobox"),
+                ("aria-autocomplete", "list"),
+                ("aria-expanded", "false"),
+                ("aria-controls", &list_id),
+            ] {
+                let _ = input.set_attribute(attr, value);
             }
+            let list = add(document, &wrap, "ul", "picks", "");
+            let _ = list.set_attribute("id", &list_id);
+            let _ = list.set_attribute("role", "listbox");
+            let _ = list.set_attribute("hidden", "");
             wrap
         };
         let button = |parent: &Element, class: &str, text: &str, action: &str, label: &str| {
@@ -2249,8 +2383,35 @@ mod dom {
             let _ = b.set_attribute("aria-label", label);
             let _ = b.set_attribute("title", label);
         };
-        let from = pick(&route, "From", "from", form.from);
-        button(&from, "swap", "⇅", "swap", "Swap from and to");
+        // Each end a terminal, or the airport (phase 8) by a switch, in a
+        // row of tools at its upper right.
+        let end = |label: &str, name: &str, chosen: Option<u32>, airport: bool| {
+            let wrap = if airport {
+                let wrap = add(document, &route, "div", "end", "");
+                let field = add(document, &wrap, "div", "place", "");
+                add(document, &field, "span", "", label);
+                add(document, &field, "div", "place-name", SEATAC_NAME);
+                wrap
+            } else {
+                pick(&route, label, name, chosen)
+            };
+            let tools = add(document, &wrap, "div", "end-tools", "");
+            let switch = add(document, &tools, "div", "airport-mode", "");
+            let _ = switch.set_attribute("role", "group");
+            let _ = switch.set_attribute("aria-label", &format!("{label}: a terminal or SeaTac"));
+            for (action, text, on) in [
+                (format!("{name}_terminal"), "Terminal", !airport),
+                (format!("{name}_airport"), "SeaTac", airport),
+            ] {
+                let b = add(document, &switch, "button", "", text);
+                let _ = b.set_attribute("type", "button");
+                let _ = b.set_attribute("data-plan-action", &action);
+                let _ = b.set_attribute("aria-pressed", &on.to_string());
+            }
+            tools
+        };
+        let from_tools = end("From", "from", form.from, form.from_airport);
+        button(&from_tools, "swap", "⇅", "swap", "Swap from and to");
         for (i, stop) in form.stops.iter().enumerate() {
             let row = add(document, &route, "div", "stop", "");
             pick(
@@ -2282,7 +2443,7 @@ mod dom {
                 "Add a stop on the way",
             );
         }
-        pick(&route, "To", "to", form.to);
+        end("To", "to", form.to, form.to_airport);
     }
 
     fn add_steps(document: &Document, parent: &Element, steps: &[Step]) {
@@ -2295,6 +2456,7 @@ mod dom {
                 StepKind::Start => "start",
                 StepKind::Ferry => "ferry",
                 StepKind::Change => "change",
+                StepKind::Drive => "drive",
                 StepKind::Stop => "stop",
             };
             let item = add(document, &list, "li", class, &step.text);

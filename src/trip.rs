@@ -3,15 +3,19 @@
 //! them (the day, when to set out, coming back, who's going), and the ways
 //! to go the server offers (`/plan`), as the details show them.
 
-use ferry_model::api::{Plan, PlanConnection, PlanLeg, PlanOption, PlanTrip, Vehicle};
+use ferry_model::api::{
+    NOT_READY, Plan, PlanConnection, PlanDrive, PlanLeg, PlanOption, PlanTrip, SEATAC, Vehicle,
+};
 
 use crate::finder::Loaded;
 
 /// A stay until asked otherwise (hours), and a time to be back by.
 const STAY_HOURS: u32 = 3;
 const BACK_BY: &str = "18:00";
-/// The longest stay offered (hours): the server's limit.
+/// The longest stay offered (hours): the server's limit; at the airport,
+/// where none at all is a drop-off, less.
 pub const MAX_STAY_HOURS: u32 = 72;
+pub const MAX_AIRPORT_STAY_HOURS: u32 = 12;
 /// The most passengers of a kind, and stops (the server's limits).
 pub const MAX_PASSENGERS: u32 = 20;
 pub const MAX_STOPS: usize = 4;
@@ -36,6 +40,8 @@ const SMALL_CHANCE: f64 = 0.02;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Return {
     OneWay,
+    /// By the first way back, no stay (dropping someone off).
+    Straight,
     /// After at least so many hours.
     Stay(u32),
     /// By a time (`18:00`) on the day.
@@ -53,14 +59,23 @@ pub struct StopChoice {
 /// The choices for a trip, as the details' fields set them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TripForm {
+    /// The terminal to set out from, and to go to, each kept while that
+    /// end is the airport instead.
     pub from: Option<u32>,
     pub to: Option<u32>,
+    /// Setting out from SeaTac rather than `from`, or going there rather
+    /// than `to` (phase 8): one end or the other, never both.
+    pub from_airport: bool,
+    pub to_airport: bool,
     pub stops: Vec<StopChoice>,
     /// The trip day (`2026-12-24`); None for today.
     pub date: Option<String>,
     /// When the car can be at the first terminal (`09:30`); None for now,
     /// or another day's start.
     pub after: Option<String>,
+    /// When to be at the destination by (`10:00`); None for any time.
+    /// One or the other of this and `after` is set, never both.
+    pub arrive_by: Option<String>,
     pub back: Return,
     pub vehicle: Vehicle,
     pub senior_driver: bool,
@@ -74,9 +89,12 @@ impl Default for TripForm {
         Self {
             from: None,
             to: None,
+            from_airport: false,
+            to_airport: false,
             stops: Vec::new(),
             date: None,
             after: None,
+            arrive_by: None,
             back: Return::OneWay,
             vehicle: Vehicle::Car,
             senior_driver: false,
@@ -91,9 +109,22 @@ impl TripForm {
     /// The plan's address, once there's somewhere from and somewhere to.
     /// Stops not yet picked are left out.
     pub fn url(&self) -> Option<String> {
-        let (from, to) = (self.from?, self.to?);
-        let mut url = format!("api/v1/plan?from={from}&to={to}");
-        let mut add = |name: &str, value: &str| url += &format!("&{name}={value}");
+        self.origin()?;
+        self.destination()?;
+        Some(format!("api/v1/plan?{}", self.query()))
+    }
+
+    /// The choices as `/plan`'s query, as far as they're made: `url`'s, or
+    /// a shared link's (`share`).
+    pub fn query(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let mut add = |name: &str, value: &str| parts.push(format!("{name}={value}"));
+        if let Some(from) = self.origin() {
+            add("from", &from.to_string());
+        }
+        if let Some(to) = self.destination() {
+            add("to", &to.to_string());
+        }
         let via: Vec<String> = (self.stops.iter())
             .filter_map(|s| Some(format!("{}:{}", s.terminal?, s.stay_min)))
             .collect();
@@ -106,8 +137,12 @@ impl TripForm {
         if let Some(after) = &self.after {
             add("after", after);
         }
+        if let Some(by) = &self.arrive_by {
+            add("arrive_by", by);
+        }
         match &self.back {
             Return::OneWay => {}
+            Return::Straight => add("stay_min", "0"),
             Return::Stay(hours) => add("stay_min", &(hours * 60).to_string()),
             Return::BackBy(clock) => add("back_by", clock),
         }
@@ -128,20 +163,125 @@ impl TripForm {
                 add(name, &n.to_string());
             }
         }
-        Some(url)
+        parts.join("&")
+    }
+
+    /// The choices from a query as `query` writes it; what isn't one is
+    /// left out.
+    pub fn from_query(query: &str) -> Self {
+        let mut form = Self::default();
+        let pairs: Vec<(String, String)> = (query.split('&'))
+            .filter_map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                Some((decode(name)?, decode(value)?))
+            })
+            .collect();
+        let get = |name: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        match get("from") {
+            Some(from) if from == SEATAC.to_string() => {
+                form.set("from_airport", "");
+            }
+            Some(from) => {
+                form.set("from", from);
+            }
+            None => {}
+        }
+        match get("to") {
+            Some(to) if to == SEATAC.to_string() => {
+                form.set("to_airport", "");
+            }
+            Some(to) => {
+                form.set("to", to);
+            }
+            None => {}
+        }
+        for (i, stop) in get("via").unwrap_or_default().split(',').enumerate() {
+            let (terminal, stay) = stop.split_once(':').unwrap_or((stop, "0"));
+            if terminal.is_empty() || i >= MAX_STOPS {
+                continue;
+            }
+            form.set("add_stop", "");
+            let at = form.stops.len() - 1;
+            form.set(&format!("stop:{at}"), terminal);
+            form.set(&format!("stay:{at}"), stay);
+        }
+        for name in ["date", "after", "arrive_by", "vehicle", "senior_driver"] {
+            if let Some(value) = get(name) {
+                form.set(name, value);
+            }
+        }
+        if let Some(min) = get("stay_min").and_then(|m| m.parse::<u32>().ok()) {
+            if min == 0 {
+                form.set("return", "straight");
+            } else {
+                form.set("return", "stay");
+                form.set("stay_hours", &(min / 60).to_string());
+            }
+        } else if let Some(by) = get("back_by") {
+            form.set("return", "back_by");
+            form.set("back_by", by);
+        }
+        for name in ["adults", "seniors", "youth"] {
+            if let Some(n) = get(name) {
+                form.set(name, n);
+            }
+        }
+        form
+    }
+
+    /// The link fragment to share the choices (`#trip?…`), and with `way`,
+    /// the plan for them with that way to go chosen.
+    pub fn share(&self, way: Option<usize>) -> String {
+        let mut fragment = format!("trip?{}", self.query());
+        if let Some(way) = way {
+            fragment += &format!("&plan=1&way={way}");
+        }
+        fragment
+    }
+
+    /// Where the trip starts: the terminal chosen, or SeaTac.
+    pub fn origin(&self) -> Option<u32> {
+        if self.from_airport {
+            Some(SEATAC)
+        } else {
+            self.from
+        }
+    }
+
+    /// Where the trip ends: the terminal chosen, or SeaTac.
+    pub fn destination(&self) -> Option<u32> {
+        if self.to_airport {
+            Some(SEATAC)
+        } else {
+            self.to
+        }
+    }
+
+    /// The longest stay offered at the end, and the shortest (hours).
+    pub fn stay_hours_range(&self) -> (u32, u32) {
+        if self.to_airport {
+            (1, MAX_AIRPORT_STAY_HOURS)
+        } else {
+            (1, MAX_STAY_HOURS)
+        }
     }
 
     /// The trip as a heading: "Fauntleroy → Vashon Island → Southworth",
     /// the ends not yet picked left as "…".
     pub fn title(&self, name: &dyn Fn(u32) -> String) -> String {
-        if self.from.is_none() && self.to.is_none() {
+        if self.origin().is_none() && self.destination().is_none() {
             return "Plan a trip".into();
         }
         let named = |t: Option<u32>| t.map_or_else(|| "…".to_string(), name);
         let stops = self.stops.iter().filter_map(|s| s.terminal).map(name);
-        let all: Vec<String> = std::iter::once(named(self.from))
+        let all: Vec<String> = std::iter::once(named(self.origin()))
             .chain(stops)
-            .chain([named(self.to)])
+            .chain([named(self.destination())])
             .collect();
         all.join(" → ")
     }
@@ -181,22 +321,49 @@ impl TripForm {
             ("remove_stop", Some(i)) if i < self.stops.len() => {
                 self.stops.remove(i);
             }
+            // The ends, the airport included, the other way round.
             ("swap", _) => {
                 std::mem::swap(&mut self.from, &mut self.to);
+                std::mem::swap(&mut self.from_airport, &mut self.to_airport);
                 self.stops.reverse();
             }
+            // The airport at one end or the other, never both.
+            ("from_airport", _) => {
+                self.from_airport = true;
+                self.to_airport = false;
+            }
+            ("to_airport", _) => {
+                self.to_airport = true;
+                self.from_airport = false;
+            }
+            ("from_terminal", _) => self.from_airport = false,
+            ("to_terminal", _) => self.to_airport = false,
             ("date", _) => self.date = Some(value.to_string()).filter(|d| !d.is_empty()),
-            ("after", _) => self.after = clock(value),
+            // One or the other: a time at the start, or at the destination.
+            ("after", _) => {
+                self.after = clock(value);
+                if self.after.is_some() {
+                    self.arrive_by = None;
+                }
+            }
+            ("arrive_by", _) => {
+                self.arrive_by = clock(value);
+                if self.arrive_by.is_some() {
+                    self.after = None;
+                }
+            }
             ("return", _) => {
                 self.back = match value {
+                    "straight" => Return::Straight,
                     "stay" => Return::Stay(STAY_HOURS),
                     "back_by" => Return::BackBy(BACK_BY.to_string()),
                     _ => Return::OneWay,
                 }
             }
             ("stay_hours", _) => {
-                if let Some(h) = value.parse::<u32>().ok().filter(|h| *h >= 1) {
-                    self.back = Return::Stay(h.min(MAX_STAY_HOURS));
+                let (least, most) = self.stay_hours_range();
+                if let Some(h) = value.parse::<u32>().ok().filter(|h| *h >= least) {
+                    self.back = Return::Stay(h.min(most));
                 }
             }
             ("back_by", _) => {
@@ -217,16 +384,31 @@ impl TripForm {
             ("youth", _) => self.youth = count(value).unwrap_or(self.youth),
             _ => {}
         }
+        // A stay at the end within what's offered there.
+        let (least, most) = self.stay_hours_range();
+        if let Return::Stay(h) = &mut self.back {
+            *h = (*h).clamp(least, most);
+        }
         *self != was
     }
 
+    /// The terminal chosen in field `name` (`from`, `to`, `stop:1`).
+    pub fn terminal(&self, name: &str) -> Option<u32> {
+        match name.split_once(':') {
+            Some(("stop", i)) => self.stops.get(i.parse::<usize>().ok()?)?.terminal,
+            _ if name == "from" => self.from,
+            _ if name == "to" => self.to,
+            _ => None,
+        }
+    }
+
     /// A terminal picked on the map while planning: where from, if that's
-    /// not chosen yet, or else where to, if that's not. Says whether it
-    /// was taken.
+    /// not chosen yet, or else where to, if that's not (an end at the
+    /// airport left be). Says whether it was taken.
     pub fn pick(&mut self, terminal: u32) -> bool {
-        let slot = if self.from.is_none() {
+        let slot = if self.from.is_none() && !self.from_airport {
             &mut self.from
-        } else if self.to.is_none() && self.from != Some(terminal) {
+        } else if self.to.is_none() && !self.to_airport && self.from != Some(terminal) {
             &mut self.to
         } else {
             return false;
@@ -234,6 +416,38 @@ impl TripForm {
         *slot = Some(terminal);
         true
     }
+}
+
+/// A shared trip's link fragment (`TripForm::share`, with or without its
+/// `#`): the choices, and whether it was planned, with which way to go.
+pub fn shared(fragment: &str) -> Option<(TripForm, Option<usize>)> {
+    let query = fragment.trim_start_matches('#').strip_prefix("trip?")?;
+    let form = TripForm::from_query(query);
+    let value =
+        |name: &str| (query.split('&')).find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
+    let way = value("plan")
+        .filter(|p| *p == "1")
+        .map(|_| value("way").and_then(|w| w.parse().ok()).unwrap_or(0));
+    Some((form, way))
+}
+
+/// `%`-escapes undone (a link may come back with its `:` and `,` escaped);
+/// None for a broken one.
+fn decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A trip's details: the choices, and the ways to go, one chosen (lit on
@@ -250,10 +464,27 @@ pub struct PlanView {
     /// its driver (its fields then stay open).
     pub party: String,
     pub party_changed: bool,
+    /// Whether there's a trip to plan (somewhere from and somewhere to):
+    /// the Plan button works then.
+    pub can_plan: bool,
+    /// Planned for the choices as they stand: a link shares the plan,
+    /// not only the choices.
+    pub planned: bool,
     /// Still finding, nothing found, or why not.
     pub status: String,
     pub options: Vec<OptionView>,
     pub chosen: usize,
+}
+
+/// What's known before any plan: the terminals to choose from, by name;
+/// today's trip day; the last day published, from a plan fetched before;
+/// and why the plan asked for didn't come, the server's message, if it
+/// said.
+pub struct Known {
+    pub terminals: Vec<(u32, String)>,
+    pub today: Option<String>,
+    pub published_thru: Option<String>,
+    pub why_missing: Option<String>,
 }
 
 /// One way to go, as listed.
@@ -290,6 +521,8 @@ pub enum StepKind {
     Ferry,
     /// Change boats.
     Change,
+    /// Drive to another terminal between boats.
+    Drive,
     /// Time at a stop on the way.
     Stop,
 }
@@ -302,36 +535,45 @@ pub struct Words<'a> {
     pub day: &'a dyn Fn(f64) -> String,
 }
 
-/// The details for a trip, from the plan as it stands; `terminals` are
-/// those to choose from.
+/// The details for a trip: its plan as fetched, or None until the Plan
+/// button asks for one for the choices as they stand.
 pub fn view(
     form: &TripForm,
-    terminals: Vec<(u32, String)>,
+    known: Known,
     chosen: usize,
-    plan: Loaded<Plan>,
+    plan: Option<Loaded<Plan>>,
     words: &Words,
 ) -> PlanView {
     let mut view = PlanView {
         form: form.clone(),
-        terminals,
-        first_date: None,
-        last_date: None,
+        terminals: known.terminals,
+        first_date: known.today,
+        last_date: known.published_thru,
         party: party(form),
         party_changed: party(form) != party(&TripForm::default()),
+        can_plan: form.url().is_some(),
+        planned: plan.is_some(),
         status: String::new(),
         options: Vec::new(),
         chosen,
     };
-    if form.url().is_none() {
-        view.status = "Choose where from and where to.".into();
+    if !view.can_plan {
+        view.status = "Choose where from and where to, then Plan.".into();
         return view;
     }
+    let Some(plan) = plan else {
+        view.status = "Press Plan to find ways to go.".into();
+        return view;
+    };
     match plan {
         Loaded::Pending => view.status = "Finding ways to go…".into(),
         Loaded::Missing => {
-            view.status = "No plan for this: the day may not be published yet, or the \
-                           server is busy. Try another day, or again shortly."
-                .into();
+            view.status = match known.why_missing.as_deref() {
+                // Asked again shortly (see App::receive_fetches).
+                Some(NOT_READY) => "Still loading the schedules for that day: trying again…".into(),
+                Some(why) if !why.starts_with("HTTP") => format!("No plan for this: {why}."),
+                _ => "No plan for this: the server didn't answer. Press Plan to try again.".into(),
+            };
         }
         Loaded::Here(plan) => {
             view.first_date = Some(plan.today.clone());
@@ -342,8 +584,11 @@ pub fn view(
                 .collect();
             view.chosen = chosen.min(view.options.len().saturating_sub(1));
             if view.options.is_empty() {
-                view.status = match form.back {
-                    Return::OneWay => "No way by car from the time asked on this day.",
+                view.status = match (&form.back, &form.arrive_by) {
+                    (Return::OneWay, None) => "No way by car from the time asked on this day.",
+                    (Return::OneWay, Some(_)) => {
+                        "No way by car that arrives by the time asked: try a later time."
+                    }
                     _ => {
                         "No way there and back by car from the time asked: try a shorter \
                          stay or another time."
@@ -354,6 +599,27 @@ pub fn view(
         }
     }
     view
+}
+
+/// The terminals to suggest for what's typed in a terminal field, best
+/// first by the finder's fuzzy match; with nothing typed, every one in
+/// the order given (by name).
+pub fn suggest<'a>(typed: &str, terminals: &'a [(u32, String)]) -> Vec<&'a (u32, String)> {
+    if typed.trim().is_empty() {
+        return terminals.iter().collect();
+    }
+    let names = terminals.iter().map(|(_, name)| name.as_str());
+    (crate::search::best(typed, names, terminals.len()).into_iter())
+        .map(|i| &terminals[i])
+        .collect()
+}
+
+/// The terminal named `typed` exactly, case and spaces at the ends aside.
+pub fn named(typed: &str, terminals: &[(u32, String)]) -> Option<u32> {
+    let typed = typed.trim();
+    (terminals.iter())
+        .find(|(_, name)| name.trim().eq_ignore_ascii_case(typed))
+        .map(|&(id, _)| id)
 }
 
 /// The terminal pairs to light on the map for option `chosen`: each
@@ -414,6 +680,18 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
     } else {
         format!("{ferries} ferries")
     }];
+    // Between boats, and to or from the airport.
+    let drives: usize = (trips.iter())
+        .map(|t| {
+            let between = t.connections.iter().filter(|c| c.drive.is_some()).count();
+            between + usize::from(t.start_drive.is_some()) + usize::from(t.end_drive.is_some())
+        })
+        .sum();
+    match drives {
+        0 => {}
+        1 => summary.push("1 drive".into()),
+        n => summary.push(format!("{n} drives")),
+    }
     let between_ms: i64 = trips.iter().map(|t| t.wait_ms).sum();
     if between_ms > 0 {
         summary.push(format!("{} between boats", duration(between_ms)));
@@ -439,11 +717,14 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
             });
         }
     }
+    // From the airport, it starts on leaving it.
+    let starts_ms =
+        (first.start_drive.as_ref()).map_or(first.departs_ms, |d| first.arrive_by_ms - d.ms);
     OptionView {
         heading: format!(
             "{} → {}",
-            when(first.departs_ms, asked_day),
-            when(last.arrives_ms, &(words.day)(first.departs_ms as f64))
+            when(starts_ms, asked_day),
+            when(last.arrives_ms, &(words.day)(starts_ms as f64))
         ),
         summary: summary.join(" · "),
         risky: o.miss_chance.is_some_and(|p| p >= SMALL_CHANCE),
@@ -463,7 +744,18 @@ fn steps(trip: &PlanTrip, first: bool, words: &Words) -> Vec<Step> {
     let (name, clock) = (words.name, words.clock);
     let start = &trip.legs[0];
     let verb = if first { "Be at" } else { "Back in line at" };
-    let mut steps = vec![Step {
+    let mut steps = Vec::new();
+    // From the airport: leave it, and drive to the first terminal.
+    if let Some(d) = &trip.start_drive {
+        let leave_ms = trip.arrive_by_ms - d.ms;
+        steps.push(Step {
+            kind: StepKind::Start,
+            text: format!("Leave {} by {}", name(d.from), clock(leave_ms as f64)),
+            details: Vec::new(),
+        });
+        steps.push(drive(d, words));
+    }
+    steps.push(Step {
         kind: StepKind::Start,
         text: format!(
             "{verb} {} by {}",
@@ -471,12 +763,21 @@ fn steps(trip: &PlanTrip, first: bool, words: &Words) -> Vec<Step> {
             clock(trip.arrive_by_ms as f64)
         ),
         details: Vec::new(),
-    }];
+    });
     for (i, leg) in trip.legs.iter().enumerate() {
         steps.push(ferry(leg, words));
         if let Some(c) = trip.connections.get(i) {
+            if let Some(d) = &c.drive {
+                steps.push(drive(d, words));
+            }
             steps.push(change(c, leg, words));
         }
+    }
+    // To the airport: the drive there, and when.
+    if let Some(d) = &trip.end_drive {
+        let mut step = drive(d, words);
+        step.text += &format!(", there by {}", clock(trip.arrives_ms as f64));
+        steps.push(step);
     }
     steps
 }
@@ -508,9 +809,25 @@ fn ferry(leg: &PlanLeg, words: &Words) -> Step {
     }
 }
 
+/// "Drive to Mukilteo, about 50 min (busy time)", to the nearest 5
+/// minutes.
+fn drive(d: &PlanDrive, words: &Words) -> Step {
+    let five_ms = 5 * 60_000;
+    let about = duration((d.ms + five_ms / 2) / five_ms * five_ms);
+    let rush = if d.rush { " (busy time)" } else { "" };
+    Step {
+        kind: StepKind::Drive,
+        text: format!("Drive to {}, about {about}{rush}", (words.name)(d.to)),
+        details: vec![
+            "Free-flow time, padded for traffic and getting from one line to the next".into(),
+        ],
+    }
+}
+
 fn change(c: &PlanConnection, incoming: &PlanLeg, words: &Words) -> Step {
     let (name, clock) = (words.name, words.clock);
-    let ashore = duration(c.arrive_by_ms - incoming.arrives_ms);
+    let off_ms = incoming.arrives_ms + c.drive.as_ref().map_or(0, |d| d.ms);
+    let ashore = duration(c.arrive_by_ms - off_ms);
     let mut details = vec![match c.miss_chance {
         Some(p) if p < SMALL_CHANCE => {
             format!("Made in nearly all of {} past sailings", c.observations)
@@ -568,6 +885,7 @@ mod tests {
             12 => "Kingston",
             20 => "Southworth",
             22 => "Vashon Island",
+            SEATAC => "SeaTac Airport",
             _ => "?",
         }
         .into()
@@ -581,6 +899,15 @@ mod tests {
 
     fn day(ms: f64) -> String {
         if ms < 86_400_000.0 { "Wed" } else { "Thu" }.into()
+    }
+
+    fn known() -> Known {
+        Known {
+            terminals: vec![],
+            today: Some("2026-12-09".into()),
+            published_thru: None,
+            why_missing: None,
+        }
     }
 
     const WORDS: Words = Words {
@@ -628,6 +955,16 @@ mod tests {
         assert!(!form.set("back_by", "6pm"));
         assert!(form.set("return", "back_by"));
         assert!(form.url().unwrap().contains("&back_by=18:00"));
+        assert!(form.set("after", ""));
+        assert!(!form.url().unwrap().contains("after"));
+        // A time at the start or at the destination, not both.
+        assert!(form.set("after", "09:30"));
+        assert!(form.set("arrive_by", "10:15"));
+        let url = form.url().unwrap();
+        assert!(url.contains("&arrive_by=10:15") && !url.contains("after"));
+        assert!(form.set("after", "08:00"));
+        let url = form.url().unwrap();
+        assert!(url.contains("&after=08:00") && !url.contains("arrive_by"));
         assert!(form.set("after", ""));
         assert!(!form.url().unwrap().contains("after"));
     }
@@ -697,6 +1034,8 @@ mod tests {
             arrive_by_ms: (7 * 60 + 55) * 60_000,
             departs_ms: (8 * 60 + 15) * 60_000,
             arrives_ms: (9 * 60 + 40) * 60_000,
+            start_drive: None,
+            end_drive: None,
             wait_ms: 45 * 60_000,
             miss_chance: Some(0.125),
             fare_cents: Some(2000),
@@ -712,6 +1051,7 @@ mod tests {
                 observations: 8,
                 few_observations: true,
                 next_departs_ms: Some(11 * 60 * 60_000),
+                drive: None,
             }],
         }
     }
@@ -724,6 +1064,7 @@ mod tests {
             today: "2026-12-10".into(),
             published_thru: Some("2027-03-20".into()),
             ready_ms: 0,
+            arrive_by_ms: None,
             mode: Mode::Car,
             party: Party::default(),
             stops: vec![],
@@ -747,7 +1088,7 @@ mod tests {
     #[test]
     fn lays_out_the_ways_to_go() {
         let plan = plan();
-        let view = view(&chosen(), vec![], 3, Loaded::Here(&plan), &WORDS);
+        let view = view(&chosen(), known(), 3, Some(Loaded::Here(&plan)), &WORDS);
         assert_eq!(view.chosen, 0);
         assert_eq!(
             (view.first_date.as_deref(), view.last_date.as_deref()),
@@ -803,7 +1144,7 @@ mod tests {
             back: None,
             stay_ms: None,
         }]);
-        let view = view(&chosen(), vec![], 0, Loaded::Here(&plan), &WORDS);
+        let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
         let o = &view.options[0];
         let kinds: Vec<StepKind> = o.out.iter().map(|s| s.kind).collect();
         use StepKind::*;
@@ -815,14 +1156,273 @@ mod tests {
     }
 
     #[test]
+    fn drives_between_boats() {
+        // Off at Vashon Island, a drive to Southworth, then on to Edmonds.
+        let mut there = two_boats();
+        there.legs[1] = leg(20, 8, 9 * 60 + 20, 9 * 60 + 40);
+        there.connections[0].terminal = 20;
+        there.connections[0].drive = Some(PlanDrive {
+            from: 22,
+            to: 20,
+            ms: 23 * 60_000,
+            rush: true,
+        });
+        let plan = plan_of(vec![PlanOption {
+            miss_chance: Some(0.0),
+            fare_cents: Some(2000),
+            there: vec![there],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        }]);
+        let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        let o = &view.options[0];
+        assert_eq!(
+            o.summary,
+            "2 ferries · 1 drive · 45 min between boats · $20.00"
+        );
+        let texts: Vec<&str> = o.out.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Be at Fauntleroy by 7:55",
+                "8:15 Fauntleroy → Vashon Island 8:35 · Kitsap",
+                "Drive to Southworth, about 25 min (busy time)",
+                "Change at Southworth: in line by 9:00 (2 min to spare)",
+                "9:20 Southworth → Edmonds 9:40 · Kitsap",
+            ]
+        );
+        assert_eq!(o.out[2].kind, StepKind::Drive);
+        assert_eq!(lit_pairs(&plan, 0), [(9, 22), (20, 8)]);
+    }
+
+    #[test]
+    fn suggests_terminals_for_what_is_typed() {
+        let terminals: Vec<(u32, String)> = [
+            (3, "Bainbridge Island"),
+            (4, "Bremerton"),
+            (5, "Clinton"),
+            (12, "Kingston"),
+            (11, "Coupeville "),
+        ]
+        .map(|(id, name)| (id, name.to_string()))
+        .into();
+        let ids = |typed: &str| {
+            suggest(typed, &terminals)
+                .iter()
+                .map(|t| t.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(""), [3, 4, 5, 12, 11]);
+        assert_eq!(ids("brem")[0], 4);
+        // Fuzzy: letters in order, not side by side.
+        assert_eq!(ids("bmtn"), [4]);
+        assert_eq!(ids("kngs"), [12]);
+        assert!(ids("xyz").is_empty());
+        assert_eq!(named(" clinton ", &terminals), Some(5));
+        assert_eq!(named("Coupeville", &terminals), Some(11));
+        assert_eq!(named("Clint", &terminals), None);
+        let mut form = chosen();
+        form.set("add_stop", "");
+        form.set("stop:0", "22");
+        let fields = ["from", "to", "stop:0", "stop:1", "nope"].map(|f| form.terminal(f));
+        assert_eq!(fields, [Some(9), Some(20), Some(22), None, None]);
+    }
+
+    #[test]
+    fn goes_to_the_airport() {
+        let mut form = chosen();
+        assert!(form.set("return", "stay"));
+        assert!(form.set("stay_hours", "20"));
+        assert!(form.set("to_airport", ""));
+        assert_eq!(form.title(&names), "Fauntleroy → SeaTac Airport");
+        // The stay there is cut to 12 hours; none is straight back.
+        assert_eq!(
+            form.url().unwrap(),
+            format!("api/v1/plan?from=9&to={SEATAC}&stay_min=720")
+        );
+        assert!(!form.set("stay_hours", "0"));
+        assert!(form.set("return", "straight"));
+        assert!(form.url().unwrap().ends_with("&stay_min=0"));
+        assert_eq!(shared(&form.share(None)).unwrap().0.back, Return::Straight);
+        assert!(form.set("return", "stay"));
+        assert!(form.set("stay_hours", "1"));
+        // No map click for To.
+        form.to = None;
+        assert!(!form.pick(12));
+        // Back to the terminal kept, with a stay of an hour at least.
+        assert!(form.set("to_terminal", ""));
+        assert_eq!(form.back, Return::Stay(1));
+        assert!(form.pick(12));
+        assert_eq!(form.title(&names), "Fauntleroy → Kingston");
+    }
+
+    #[test]
+    fn sets_out_from_the_airport() {
+        let mut form = chosen();
+        assert!(form.set("from_airport", ""));
+        assert_eq!(form.title(&names), "SeaTac Airport → Southworth");
+        assert_eq!(
+            form.url().unwrap(),
+            format!("api/v1/plan?from={SEATAC}&to=20")
+        );
+        // Never both ends: the airport as the end takes it from the start.
+        assert!(form.set("to_airport", ""));
+        assert!(!form.from_airport);
+        assert_eq!(form.title(&names), "Fauntleroy → SeaTac Airport");
+        // Swapped, the airport goes to the start, the terminals with it;
+        // a stay longer than the airport's 12 hours is kept at a terminal.
+        assert!(form.set("return", "stay"));
+        assert!(form.set("stay_hours", "12"));
+        assert!(form.set("swap", ""));
+        assert!(form.from_airport && !form.to_airport);
+        assert_eq!(form.title(&names), "SeaTac Airport → Fauntleroy");
+        assert!(form.set("stay_hours", "20"));
+        assert_eq!(form.back, Return::Stay(20));
+        // No map click for From; it goes to To.
+        form.to = None;
+        assert!(form.pick(12));
+        assert_eq!(form.to, Some(12));
+        // And shared by link.
+        assert_eq!(shared(&form.share(None)).unwrap().0.origin(), Some(SEATAC));
+        // A way from the airport starts on leaving it: 30 minutes before
+        // being in line at Fauntleroy by 7:55.
+        let mut there = two_boats();
+        there.start_drive = Some(PlanDrive {
+            from: SEATAC,
+            to: 9,
+            ms: 30 * 60_000,
+            rush: false,
+        });
+        let plan = plan_of(vec![PlanOption {
+            miss_chance: Some(0.0),
+            fare_cents: Some(2000),
+            there: vec![there],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        }]);
+        let view = view(&form, known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        assert_eq!(view.options[0].heading, "7:25 → 9:40");
+        assert_eq!(view.options[0].out[0].text, "Leave SeaTac Airport by 7:25");
+    }
+
+    #[test]
+    fn drives_to_and_from_the_airport() {
+        // Off at Southworth 9:40, then 25 minutes to the airport; back
+        // from it, leaving 30 minutes before being in line at Fauntleroy.
+        let mut there = two_boats();
+        there.arrives_ms = (10 * 60 + 5) * 60_000;
+        there.end_drive = Some(PlanDrive {
+            from: 20,
+            to: SEATAC,
+            ms: 25 * 60_000,
+            rush: false,
+        });
+        let mut back = two_boats();
+        back.arrive_by_ms = 15 * 60 * 60_000;
+        back.start_drive = Some(PlanDrive {
+            from: SEATAC,
+            to: 9,
+            ms: 30 * 60_000,
+            rush: true,
+        });
+        let plan = plan_of(vec![PlanOption {
+            miss_chance: Some(0.0),
+            fare_cents: Some(4000),
+            there: vec![there],
+            stop_stays_ms: vec![],
+            back: Some(back),
+            stay_ms: Some(255 * 60_000),
+        }]);
+        let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        let o = &view.options[0];
+        assert!(o.summary.contains("2 drives"), "{}", o.summary);
+        let text = |steps: &[Step]| steps.iter().map(|s| s.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            text(&o.out).last().unwrap(),
+            "Drive to SeaTac Airport, about 25 min, there by 10:05"
+        );
+        assert_eq!(
+            text(&o.back)[..3],
+            [
+                "Leave SeaTac Airport by 14:30",
+                "Drive to Fauntleroy, about 30 min (busy time)",
+                "Be at Fauntleroy by 15:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn shares_the_choices_by_link() {
+        let mut form = chosen();
+        form.set("add_stop", "");
+        form.set("stop:0", "22");
+        form.set("stay:0", "90");
+        form.set("date", "2026-12-24");
+        form.set("arrive_by", "10:15");
+        form.set("return", "stay");
+        form.set("stay_hours", "5");
+        form.set("vehicle", "motorcycle");
+        form.set("senior_driver", "true");
+        form.set("adults", "2");
+        // Every choice comes back.
+        let link = form.share(None);
+        assert!(link.starts_with("trip?from=9&to=20&via=22:90&date=2026-12-24"));
+        assert_eq!(shared(&link), Some((form.clone(), None)));
+        assert_eq!(
+            shared(&format!("#{}", form.share(Some(2)))),
+            Some((form.clone(), Some(2)))
+        );
+        // Back by a time, and to the airport.
+        form.set("return", "back_by");
+        form.set("back_by", "19:30");
+        form.set("to_airport", "");
+        // Not the terminal kept for switching back: just what's planned.
+        form.to = None;
+        assert_eq!(shared(&form.share(Some(0))), Some((form.clone(), Some(0))));
+        // Part made: just from.
+        let mut part = TripForm::default();
+        part.set("from", "12");
+        assert_eq!(part.share(None), "trip?from=12");
+        assert_eq!(shared("trip?from=12"), Some((part, None)));
+        // Escaped, and junk left out.
+        let (escaped, _) =
+            shared("trip?from=9&to=20&via=22%3A60%2C8&after=09%3A30&x=1&adults=lots").unwrap();
+        assert_eq!(escaped.stops.len(), 2);
+        assert_eq!(escaped.after.as_deref(), Some("09:30"));
+        assert_eq!(escaped.adults, 0);
+        assert_eq!(shared("#at=47.6,-122.4,20000"), None);
+    }
+
+    #[test]
     fn says_how_it_stands() {
         let form = chosen();
-        let status = |form: &TripForm, plan| view(form, vec![], 0, plan, &WORDS).status;
-        assert!(status(&TripForm::default(), Loaded::Pending).starts_with("Choose"));
-        assert!(status(&form, Loaded::Pending).starts_with("Finding"));
-        assert!(status(&form, Loaded::Missing).starts_with("No plan"));
+        let status = |form: &TripForm, plan| view(form, known(), 0, plan, &WORDS).status;
+        assert!(status(&TripForm::default(), None).starts_with("Choose"));
+        assert!(!view(&TripForm::default(), known(), 0, None, &WORDS).can_plan);
+        assert!(status(&form, None).starts_with("Press Plan"));
+        assert!(status(&form, Some(Loaded::Pending)).starts_with("Finding"));
+        assert!(status(&form, Some(Loaded::Missing)).starts_with("No plan"));
+        let missing = |why: &str| {
+            let known = Known {
+                why_missing: Some(why.into()),
+                ..known()
+            };
+            view(&form, known, 0, Some(Loaded::Missing), &WORDS).status
+        };
+        assert!(missing(NOT_READY).starts_with("Still loading"));
+        assert_eq!(
+            missing("WSF hasn't published schedules for 2027-04-01 yet"),
+            "No plan for this: WSF hasn't published schedules for 2027-04-01 yet."
+        );
+        assert!(missing("HTTP 502").ends_with("Press Plan to try again."));
         let none = plan_of(vec![]);
-        assert!(status(&form, Loaded::Here(&none)).starts_with("No way by car"));
+        assert!(status(&form, Some(Loaded::Here(&none))).starts_with("No way by car"));
+        // Before a plan, the days from what's known.
+        let view = view(&form, known(), 0, None, &WORDS);
+        assert_eq!(view.first_date.as_deref(), Some("2026-12-09"));
+        assert!(view.can_plan && view.options.is_empty());
         assert_eq!(lit_pairs(&none, 0), [(9, 20)]);
     }
 
@@ -834,7 +1434,7 @@ mod tests {
         let there = &mut plan.options[0].there[0];
         there.departs_ms += day_ms;
         there.arrives_ms += day_ms;
-        let view = view(&chosen(), vec![], 0, Loaded::Here(&plan), &WORDS);
+        let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
         assert_eq!(view.options[0].heading, "Thu, 8:15 → 9:40");
     }
 
@@ -851,8 +1451,8 @@ mod tests {
             "Motorcycle and senior driver, 2 adults, 1 youth"
         );
         let plan = plan();
-        assert!(view(&form, vec![], 0, Loaded::Here(&plan), &WORDS).party_changed);
-        assert!(!view(&chosen(), vec![], 0, Loaded::Here(&plan), &WORDS).party_changed);
+        assert!(view(&form, known(), 0, Some(Loaded::Here(&plan)), &WORDS).party_changed);
+        assert!(!view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS).party_changed);
     }
 
     #[test]

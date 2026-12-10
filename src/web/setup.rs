@@ -27,7 +27,7 @@ use crate::view::STYLE_CARTOGRAPHIC;
 
 use super::bake::{self, Bake};
 use super::debug::Perf;
-use super::dom::{listen, now_ms, page_hidden};
+use super::dom::{listen, listen_if_free, now_ms, page_hidden};
 use super::fetches::{Fetches, FinderDocs};
 use super::hex::HexGrid;
 use super::labels::Labels;
@@ -185,6 +185,7 @@ pub(super) async fn run() -> Result<(), String> {
         plans: Fetches::new(PLANS_KEEP_MS),
         trip_flown: None,
         planning: false,
+        planned: None,
         advice_check: Fetches::new(SCHEDULES_KEEP_MS),
         fleet: Fleet::default(),
         terminals: Terminals::default(),
@@ -202,6 +203,7 @@ pub(super) async fn run() -> Result<(), String> {
             items: HashMap::new(),
             open: None,
         },
+        airport_icon: element("airport")?,
         routes: Vec::new(),
         legs: Vec::new(),
         focus_points: Vec::new(),
@@ -468,12 +470,32 @@ pub(super) async fn run() -> Result<(), String> {
                 app.open_older(&button);
                 return;
             }
+            // A terminal suggested under a trip's field, clicked.
+            let suggested =
+                (clicked.as_ref()).and_then(|el| el.closest("[data-pick-terminal]").ok().flatten());
+            if let Some(item) = suggested {
+                let input = (item.parent_element())
+                    .and_then(|list| list.previous_element_sibling())
+                    .and_then(|label| label.query_selector("[data-pick]").ok().flatten())
+                    .and_then(|el| el.dyn_into::<HtmlInputElement>().ok());
+                let id = item
+                    .get_attribute("data-pick-terminal")
+                    .and_then(|t| t.parse().ok());
+                if let (Some(input), Some(id)) = (input, id) {
+                    app.terminal_picked(&input, id);
+                }
+                return;
+            }
             // A trip's buttons: a stop added or removed, the ends swapped.
             if let Some(button) =
                 (clicked.as_ref()).and_then(|el| el.closest("[data-plan-action]").ok().flatten())
             {
                 let action = button.get_attribute("data-plan-action").unwrap_or_default();
-                app.trip_field(&action, "");
+                if action == "share" {
+                    app.share_trip(&button);
+                } else {
+                    app.trip_field(&action, "");
+                }
                 return;
             }
             // A trip's way to go, chosen (not its fields).
@@ -502,6 +524,76 @@ pub(super) async fn run() -> Result<(), String> {
             }
         },
     );
+    // A trip's terminal fields (web/terminal_fields.rs).
+    let terminal_field = |e: &web_sys::Event| {
+        (e.target())
+            .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+            .filter(|input| input.has_attribute("data-pick"))
+    };
+    listen(
+        &finder_list,
+        "focusin",
+        &app,
+        move |app, e: web_sys::Event| {
+            if let Some(input) = terminal_field(&e) {
+                app.terminal_focused(&input);
+            }
+        },
+    );
+    listen(
+        &finder_list,
+        "input",
+        &app,
+        move |app, e: web_sys::Event| {
+            if let Some(input) = terminal_field(&e) {
+                app.terminal_typed(&input);
+            }
+        },
+    );
+    listen(
+        &finder_list,
+        "keydown",
+        &app,
+        move |app, e: KeyboardEvent| {
+            if let Some(input) = terminal_field(&e) {
+                app.terminal_key(&input, &e);
+            }
+        },
+    );
+    // Also fired as a picked terminal re-lays the details out, from inside
+    // that handler: skipped then.
+    listen_if_free(
+        &finder_list,
+        "focusout",
+        &app,
+        move |app, e: web_sys::Event| {
+            if let Some(input) = terminal_field(&e) {
+                app.terminal_left(&input);
+            }
+        },
+    );
+    // The mouseup of the click that focused a terminal field would put the
+    // caret down and drop the selection made to type over.
+    listen(
+        &finder_list,
+        "mouseup",
+        &app,
+        move |_, e: web_sys::Event| {
+            if let Some(input) = terminal_field(&e)
+                && input.has_attribute("data-just-focused")
+            {
+                let _ = input.remove_attribute("data-just-focused");
+                e.prevent_default();
+            }
+        },
+    );
+    // Pressing a suggestion keeps the field focused (its click picks it).
+    listen(&finder_list, "mousedown", &app, |_, e: web_sys::Event| {
+        let target = e.target().and_then(|t| t.dyn_into::<Element>().ok());
+        if target.is_some_and(|el| el.closest("[data-pick-terminal]").ok().flatten().is_some()) {
+            e.prevent_default();
+        }
+    });
     // The page of older sailings: back, more, and Escape.
     listen(
         &element("finder-page-back")?.into(),
@@ -527,7 +619,9 @@ pub(super) async fn run() -> Result<(), String> {
     );
     // A day picked for a route's schedule, in its details or on the page.
     for at in [finder_list.clone(), element("finder-page")?] {
-        listen(&at.into(), "change", &app, |app, e: web_sys::Event| {
+        // If free: a typed terminal field fires a change as picking a
+        // terminal re-lays the details out (web/terminal_fields.rs).
+        listen_if_free(&at.into(), "change", &app, |app, e: web_sys::Event| {
             // A trip's choices: fields marked data-plan, read as checked
             // for a checkbox, as their value otherwise.
             let field = (e.target())
@@ -550,7 +644,7 @@ pub(super) async fn run() -> Result<(), String> {
                 return;
             }
             let input = (e.target())
-                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
                 .filter(|i| i.has_attribute("data-day-route"));
             if let Some(input) = input {
                 app.open_day(&input);
@@ -586,6 +680,8 @@ pub(super) async fn run() -> Result<(), String> {
         app.copy_perf()
     });
 
+    // A page opened with a shared trip's link plans it.
+    app.borrow_mut().open_shared();
     animate(app);
     Ok(())
 }

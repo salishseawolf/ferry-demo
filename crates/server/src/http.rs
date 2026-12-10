@@ -838,7 +838,7 @@ fn serve(doc: Option<Arc<Doc>>, max_age_s: u32, headers: &HeaderMap) -> Response
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "not_ready",
-            "Still loading; try again shortly",
+            ferry_model::api::NOT_READY,
         );
     };
     let cache =
@@ -1176,7 +1176,7 @@ mod tests {
         for (path, status) in [
             ("/api/v1/plan?from=9", StatusCode::BAD_REQUEST),
             (
-                "/api/v1/plan?from=9&to=22&stay_min=0",
+                "/api/v1/plan?from=9&to=22&stay_min=99999",
                 StatusCode::BAD_REQUEST,
             ),
             (gone.as_str(), StatusCode::NOT_FOUND),

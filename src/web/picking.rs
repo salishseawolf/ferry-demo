@@ -6,10 +6,13 @@ use std::collections::BTreeSet;
 use crate::finder::Target;
 use crate::geo::LonLat;
 use crate::routes::legs_between;
+use ferry_model::api::SEATAC;
 use glam::DVec3;
 
 use super::{ANCHOR_CLEAR_M, ANCHOR_INLAND, ANCHOR_M, App};
 
+/// SeaTac is fitted as if it reached this far (m), its name beside it.
+const AIRPORT_FIT_M: f64 = 2000.0;
 /// A lone boat or terminal is fitted as if it reached this far (m).
 const FIT_MIN_REACH_M: f64 = 1500.0;
 
@@ -100,7 +103,7 @@ impl App {
         let form = &self.trip_form;
         let stops = form.stops.iter().filter_map(|s| s.terminal);
         let mut lit = Highlight {
-            terminals: [form.from, form.to]
+            terminals: [form.origin(), form.destination()]
                 .into_iter()
                 .flatten()
                 .chain(stops)
@@ -201,6 +204,10 @@ impl App {
                 (p - (east * d.sin() + north * d.cos()) * inland).normalize()
             });
             around(at, 0.75 * ANCHOR_M);
+        }
+        // SeaTac, with room for its name beside it.
+        if lit.terminals.contains(&SEATAC) {
+            around(super::airport::airport_unit(), AIRPORT_FIT_M);
         }
         for &r in &lit.routes {
             points.extend_from_slice(&self.routes[r].points);

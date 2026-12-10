@@ -17,9 +17,12 @@ WSDOT_API_KEY = "{{ get_env(name='WSDOT_API_KEY', default='op://K3s Service Clus
 
 [tasks.claude]
 description = "Start the Claude Code container for the project."
+# pasta's -T forwards the container's 127.0.0.1:8180 to the host's, so
+# Claude can reach the dev environment (`mise run dev`) as the browser does.
 run = """
 podman run -it --rm \
   --hostname claude-code \
+  --network pasta:-T,8180 \
   --device /dev/dri \
   --device /dev/fuse \
   --security-opt label=type:container_engine_t \
@@ -215,6 +218,10 @@ sed -i "s|^ARG TILES=.*|ARG TILES=$pinned|" Containerfile
 echo "Published $tag"
 echo "Containerfile now pins $pinned: commit it."
 '''
+
+[tasks."drives:build"]
+description = "Route drive times between terminals with OSRM on the Washington extract, into crates/server/data/drives.json (REFRESH=1 to download it again)"
+run = "tools/drives/build.sh"
 
 [tasks."tiles:routes"]
 description = "Fit WSF ferry routes from OpenStreetMap into tiles/routes/ (REFRESH=1 to fetch again)"

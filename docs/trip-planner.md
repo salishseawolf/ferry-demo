@@ -3,9 +3,10 @@
 Plan ferry trips: see published schedules by date, chain ferry routes into
 multi-hop trips that change boats at a terminal (for example Fauntleroy to
 Vashon to Southworth, or Anacortes through the San Juans), and plan round
-trips with a stay between the two directions. Drives between terminals
-(Kingston to Edmonds, drive to Mukilteo, Mukilteo to Clinton) are cancelled;
-see "Drive-time service".
+trips with a stay between the two directions. Between ferries a trip may
+drive from one terminal to another (Bremerton to Seattle, drive to
+Mukilteo, Mukilteo to Clinton), on drive times we route ourselves (phase
+2).
 
 ## Decisions
 
@@ -14,9 +15,10 @@ see "Drive-time service".
 - **Passengers:** default to a car with its driver only; a selector adds
   passengers by fare category.
 - **No new API keys** (2026-12-09): anything in the plan that needs one is
-  cancelled. That cancels drive links (phase 2), since every drive-time
-  service needs a key. The fares API takes the WSF access code the server
-  already uses, so phase 3 stays.
+  cancelled. Every drive-time service needs a key, so drive links (phase
+  2) were cancelled, then brought back on 2026-12-10 routed by ourselves
+  over OpenStreetMap (OSRM), which needs none. The fares API takes the WSF
+  access code the server already uses, so phase 3 stays.
 - **Free APIs only.**
 - **Search runs on the server** (`/api/v1/plan`).
 - **Published schedules only:** no estimated schedules beyond WSF's
@@ -51,7 +53,11 @@ Done 2026-12-09:
   than the hourly refresh first planned for days 2 to 14: a change to a day
   ahead shows within a day, and hourly once it's tomorrow.
 - The days ahead are kept in memory as assembled schedules; after a restart
-  they answer "still loading" until the first look-ahead finishes.
+  each day answers "still loading" until the look-ahead reaches it. It
+  publishes as it goes (each of the first 14 days, then every 14), since
+  the whole run takes many minutes (fixed 2026-12-10: it published only at
+  the end, so after a restart nothing past tomorrow could be planned for a
+  long while).
 - `/schedule?route=&date=` serves one trip day from today's to the last
   published, and every schedule notes that last day (`published_thru`).
   Days gone or not yet published get a 404 saying why.
@@ -62,13 +68,50 @@ Done 2026-12-09:
 - The offline fake WSF answers `validdaterange` (21 days ahead by default,
   `FAKE_WSF_PUBLISHED_DAYS`), and `dev:smoke` checks the day page.
 
-### 2. Drive links (cancelled)
+### 2. Drive links
 
-Cancelled 2026-12-09: no new API keys, and every drive-time service needs
-one. The planned openrouteservice fetch tool and the server's drive module
-with peak factors by time band were written and removed uncommitted. A
-keyless way back would be routing ourselves over OpenStreetMap data (for
-example OSRM in a container on a Washington extract).
+Done 2026-12-10 (`crates/server/src/drives.rs`, `tools/drives/`), after
+being cancelled on 2026-12-09 for want of a keyless drive-time service: we
+route ourselves. The first table has 26 pairs (52 drives), from Seattle to
+Fauntleroy at 19 minutes to Bainbridge Island to Point Defiance at 88.
+
+- **Drive table:** `mise run drives:build` downloads Geofabrik's
+  Washington extract (about 370 MB, kept out of git), runs the official
+  OSRM image in podman over it, and writes the free-flow minutes between
+  every pair of terminals, both ways, to `crates/server/data/drives.json`.
+  Only pairs within 90 minutes are kept. The file carries the extract's
+  date and "© OpenStreetMap contributors" (ODbL), and is committed, so
+  neither the server nor the offline harness makes any outbound call for
+  it. Rebuilt by hand when terminals or roads change.
+- **Traffic padding:** free-flow times 1.4 at busy times (Pacific, by
+  when the drive starts), 1.0 otherwise (changed 2026-12-10 from 1.6 and
+  1.2), plus a flat 10 minutes to get off the boat and into the next
+  line. Busy times are the ferry advice's
+  (`calendar::busy`, since 2026-12-10; first weekdays 6:30 to 9:30 AM and
+  3 to 7 PM only): weekday commutes 6 to 9 AM and 3 to 7 PM, Friday
+  afternoons 1 to 8 PM, weekends 9 AM to 7 PM, and holidays with their
+  long weekends all day. The factors are guesses, kept as constants: the
+  recorder sees ferries, not roads, so dev data can't check them. Not
+  modeled: which way traffic flows, which road, a drive running into a
+  busy time, and the day's actual traffic.
+- **Search:** at a change, the car either stays at the terminal it landed
+  at, as before, or drives to another terminal in the table. A sailing
+  there is caught when landing, plus the padded drive, is no later than
+  its departure less that terminal's arrive-by lead. At most 2 drives a
+  trip, and only between ferries: the first boat leaves From and the last
+  lands at To. With all else equal, fewer drives beats more. The chance
+  of a missed connection after a drive comes from the ferry's lateness
+  alone; the padding stands for the road.
+- **API:** a `PlanConnection` says whether it's a drive, with the
+  terminal driven to and the padded minutes, and whether a busy time
+  padded it (`rush`).
+- **Client:** a Drive step, "Drive to Mukilteo, about 50 min (busy
+  time)", to the nearest 5 minutes, and the drives counted in the
+  summary; fares are the ferries'. The map lights both terminals of a
+  drive, no road drawn.
+- **Tests:** planner unit tests with a hand-built drive, the padding by
+  time band, the offline harness serving the same table, and `dev:smoke`
+  planning a trip that needs a drive at every size and map mode.
 
 ### 3. Fares
 
@@ -136,7 +179,8 @@ user.
   the history (by route, terminal and time of day), usual crossing times
   (`stats::crossings`), fares, and how full drive-up usually is on
   reservation routes.
-- **Queries:** depart-after only; arrive-by ("last boat home") later.
+- **Queries:** depart after a time, and since 2026-12-10 arrive by one
+  too (phase 6).
 
 ### 5. Round trips
 
@@ -159,7 +203,9 @@ Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
 
 - **Query:** `from`, `to` (WSF ids), `date` (a trip day, today's by
   default), `after` (`09:30` Pacific on that day; now for today, else the
-  day's start), `mode=car`, the party as for `/fares`, and for a round trip
+  day's start), `arrive_by` (when to be at `to`, as `back_by` is given:
+  every way there lands by then, and the last few to leave are offered;
+  a round trip's `back_by` comes after it), `mode=car`, the party as for `/fares`, and for a round trip
   `stay_min` (up to 3 days) or `back_by` (`18:00` on the day, or
   `2026-12-26T18:00`, up to 3 days on). `after` is when the car can be
   at the first terminal: the first sailing is one it can be in line for by
@@ -212,30 +258,96 @@ switch with fields, and stops on the way:
   finder from searching to planning (pressed while planning); a "Plan a
   trip" heading takes the search field's place, so the field keeps nearly
   its full width when searching. Pressed again, it's back to searching.
-- **Where:** From and To pick from the terminals by name (swap button
-  between them); up to 4 stops, each with a stay at least (pass through, 30
-  min to 24 h) and a remove button. While From or To is open, a terminal
-  clicked on the map fills it. The trip's title follows ("Fauntleroy →
+- **Where:** From and To (swap button between them) and up to 4 stops,
+  each with a stay at least (pass through, 30 min to 24 h) and a remove
+  button. Each terminal is typed, with suggestions by the finder's fuzzy
+  match ("kngs" finds Kingston; every terminal with nothing typed): arrow
+  keys and Enter or a click pick one, Escape or leaving mid-word puts back
+  the one chosen, and a name typed in full is taken
+  (`src/web/terminal_fields.rs`). A terminal clicked on the map fills From,
+  or To once From is set. The trip's title follows ("Fauntleroy →
   Southworth → Vashon Island").
-- **Choices:** the day (bounded by today and the last published), when the
-  car can be at the first terminal (now by default), coming back (one way,
-  after a stay of at least N hours, or back by a time; straight home, not
-  back through the stops), and "Who's going" folded into a line (vehicle,
+- **Choices:** the day (bounded by today and the last published) beside
+  coming back (one way, straight back by the first way, after a stay, or
+  back by a time; straight back since 2026-12-10, `stay_min=0`); then, side by side with "or" between, one or the other of
+  "Arrive at the start terminal" (now by default) and "Arrive at the
+  destination terminal" (setting one clears the other). Coming back is
+  one way, after a stay of at least N hours, or back by a time (straight
+  home, not back through the stops); its hours or time go on the row
+  after. "Who's going" is folded into a line (vehicle,
   senior driver, passengers), open once it's other than a car and driver.
   They're kept across trips and modes.
+- **Copy link** (beside Plan; `src/web/sharing.rs`): copies a link to the
+  choices so far, or once planned to the plan with its way to go chosen,
+  and puts it in the address bar too (for where the clipboard isn't
+  allowed): `#trip?` and `/plan`'s query (`TripForm::query`), with
+  `&plan=1&way=N` for a plan. A page opened with one plans it again,
+  naming the trip once the terminals load; a day gone by then gets the
+  server's "Trips are planned from today" instead.
+- **Plan button:** nothing is planned until it's pressed (it's greyed out
+  until From and To are chosen). Changing a choice afterwards clears the
+  ways to go, and the map's lit way, until Plan is pressed again, so
+  they're never for other choices than those shown. Before any plan, the
+  day field starts at today's trip day, worked out in the browser. Pressed
+  again after a failed fetch, Plan asks again at once. A plan the server
+  is still loading schedules for says so and is asked for again every 3
+  seconds; another refusal shows the server's reason ("WSF hasn't
+  published schedules for … yet").
 - **Ways to go** as cards: times (with the day where it's not the one
   asked), ferries, time between boats, fare for the party, the chance of a
   missed connection in words (marked where it matters), then "Be at X by",
-  each ferry with its boat, reservations and footnotes, each change with
+  each ferry with its boat, reservations and footnotes, each drive between
+  terminals (phase 2), each change with
   its spare time, record and the next boat if missed, each stop's time
   there and "Back in line at X by"; a round trip adds the stay and the way
   back.
 - **Map:** the chosen way's legs and terminals lit, everything else faded;
   the map flies to them once the plan arrives, and on choosing another.
 - **Phones:** all of it in the bottom sheet, as other details are.
-- `dev:smoke` checks the route button, From and To naming the trip, ways
-  to go for tomorrow, choosing another, a stop with a stay, a round trip,
+- `dev:smoke` checks the route button, From and To naming the trip,
+  nothing planned before Plan, ways to go for tomorrow, choosing another, a stop with a stay, a round trip,
   and back to searching, at every size and map mode.
+
+### 8. To and from SeaTac
+
+Done 2026-12-10. A switch on the From row and on the To row (Terminal or
+SeaTac) starts or ends the trip at SeaTac Airport instead of a terminal,
+one end or the other, never both (switching one end to SeaTac switches
+the other back); everything else (stops, times, coming back, who's going)
+is planned as for terminals. Swap flips the airport to the other end.
+
+- **Place:** SeaTac is `ferry_model::api::SEATAC` (1000, clear of WSF's
+  terminal ids), a trip's `from` or `to` (`/plan?to=1000`), never both
+  nor a stop. The drive table
+  (phase 2) has the drives between it and each terminal within 90 minutes
+  (to its departures drive), padded as other drives are.
+- **Search:** the last boat may land at any terminal with a drive to the
+  airport, then that drive; arrival (and `arrive_by`) is at the airport.
+  From it, or on the way back from it, a trip starts with a drive to the
+  first terminal, padded for when it sets out; "Leave the airport" is the
+  earliest to set out, and a card's times start then. The way back goes
+  home to the starting terminal, or to the airport. No drives
+  to the airport between boats, and no trip that's only a drive.
+- **Stay at the airport:** straight back (a drop-off) or 1 to 12 hours, by the
+  user's choice (seeing someone off, or meeting them); "back by" as for
+  terminals.
+- **Cards:** "Drive to SeaTac Airport, about 25 min, there by 10:05 AM" at
+  the end; coming back, "Leave SeaTac Airport by…" and the drive to the
+  terminal first. The summary counts these drives too.
+- **Form:** an end at SeaTac is a fixed box, a map click fills only the
+  other, the end time reads "Arrive at the airport", and the
+  stay's hours run 1 to 12 (a longer stay is cut to 12). Switching back
+  keeps the terminal chosen before.
+- **Map:** an airplane icon on a disc marks SeaTac (`src/web/airport.rs`,
+  `#airport`), an HTML overlay placed each frame like the notice dots, so
+  it shows over the GPU and the flat map alike. It's sized like the
+  terminal anchors, named as they are ("SeaTac Airport", placed clear of
+  other names), fades with them, is lit on a trip there, and is included,
+  with room for its name, when the map flies to such a trip. The map key
+  lists it.
+- `dev:smoke` plans Vashon Island to SeaTac (Fauntleroy's boat, then the
+  drive) and a drop-off there, and checks the icon is shown and lit, at
+  every size and map mode.
 
 ### Testing
 
@@ -247,7 +359,8 @@ switch with fields, and stops on the way:
 
 ## Order
 
-0, 1, 3, 4, 5, 6, 7 (2 cancelled). Phases 1 and 3 gather the schedules and
+0, 1, 3, 4, 5, 6, 7, then 2 (cancelled, then brought back), then 8; all
+done. Phases 1 and 3 gather the schedules and
 fares that phase 4's search needs.
 
 ## Drive-time service
@@ -255,6 +368,7 @@ fares that phase 4's search needs.
 Status: spike done 2026-12-09. First decision: option 2 below,
 OpenRouteService free-flow times stored once per link, times our own peak
 factors. Then cancelled the same day: every service below needs an API key.
+Superseded 2026-12-10 by routing ourselves with OSRM (phase 2).
 
 What the spike had to answer for each candidate:
 
