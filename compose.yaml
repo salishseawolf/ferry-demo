@@ -24,7 +24,7 @@ services:
   db:
     # Debian-based, for real locales: text sorts as it will in production,
     # which Alpine's musl (byte order only) wouldn't.
-    image: docker.io/library/postgres:18@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4
+    image: docker.io/library/postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
     environment:
       # Dev only, and reachable from this machine only (see ports).
       POSTGRES_USER: ferry
