@@ -218,6 +218,17 @@ impl Trip {
         }
     }
 
+    /// Time at the wheel: to the first terminal, between boats and from
+    /// the last.
+    pub fn drive_ms(&self) -> i64 {
+        (self.connections.iter())
+            .filter_map(|c| c.drive.as_ref())
+            .chain(&self.start_drive)
+            .chain(&self.end_drive)
+            .map(|d| d.ms)
+            .sum()
+    }
+
     /// The drives between boats.
     pub fn drives(&self) -> usize {
         self.connections
@@ -348,40 +359,140 @@ fn best_of(trips: &[Trip]) -> Vec<Trip> {
     best
 }
 
-/// The most other ways offered (`alternates`), and how much later than
-/// the soonest way they may arrive (or with an arrive-by, how much sooner
-/// than the last they may leave).
+/// The most other ways offered (`alternates`, but for one late or early
+/// after them), and how much later than the soonest way they may arrive
+/// (or with an arrive-by, how much sooner than the last they may set out;
+/// late, how late they may arrive; early, how early they may set out).
 pub const MAX_ALTERNATES: usize = 3;
-const ALTERNATE_SLACK_MS: i64 = 90 * MINUTE_MS;
+pub const ALTERNATE_SLACK_MS: i64 = 90 * MINUTE_MS;
+/// How much a way late must let one set out later than any on time, or
+/// one early arrive sooner, to be worth offering.
+const HELPS_BY_MS: i64 = 10 * MINUTE_MS;
 
 /// Other ways from `query.from` to `query.to` than by the ferries of
 /// `taken` (each a way's legs, as from and to): by other ferries, and
 /// driving from the start to another terminal, or from the last landing
 /// to the end, if that helps (Bremerton to Seattle by Bainbridge). For each
 /// other set of ferries, the way that arrives first, or with
-/// `arrive_by_ms`, the last to leave that's there by then; the first few
-/// to arrive (or the last to leave), within `ALTERNATE_SLACK_MS` of the
-/// best way of all.
+/// `arrive_by_ms`, the last to set out that's there by then; the first few
+/// to arrive (or the last to set out), within `ALTERNATE_SLACK_MS` of the
+/// best way of all. Setting out is when to be in line, or to leave the
+/// start for a drive, so a way that drives first isn't measured from its
+/// boat against one that isn't. With `arrive_by_ms`, the ways that come
+/// nearest, late, too: for each set of ferries (`taken`'s too, a later
+/// boat of the same) the first to arrive after it, within
+/// `ALTERNATE_SLACK_MS`, and only if it sets out `HELPS_BY_MS` later than
+/// any way on time; the nearest after those on time, or the first few,
+/// if none is. Without, and with `early_from_ms`, likewise those that set
+/// out early, from then: for each set of ferries the last to set out
+/// before `query.ready_ms`, and only if it arrives `HELPS_BY_MS` sooner
+/// than any way on time. Only ways `worth` it are tried (driving all the
+/// way doesn't outdo them, say).
 pub fn alternates(
     inputs: &Inputs,
     query: &Query,
     taken: &[Vec<(u32, u32)>],
     arrive_by_ms: Option<i64>,
+    early_from_ms: Option<i64>,
+    worth: &dyn Fn(&Trip) -> bool,
 ) -> Vec<Trip> {
-    // Better first: arriving sooner, or by a time, leaving later.
-    let rank = |t: &Trip| match arrive_by_ms {
-        None => (t.arrives_ms(), -t.leaves_ms()),
-        Some(_) => (-t.leaves_ms(), t.arrives_ms()),
+    let Some(by) = arrive_by_ms else {
+        let from_ms = early_from_ms.map_or(query.ready_ms, |ms| ms.min(query.ready_ms));
+        let early_query = Query {
+            ready_ms: from_ms,
+            ..query.clone()
+        };
+        let (on_time, early): (Vec<Trip>, Vec<Trip>) = (all_trips(inputs, &early_query, true)
+            .into_iter())
+        .filter(|t| worth(t))
+        .partition(|t| t.sets_out_ms() >= query.ready_ms);
+        let (on_time, early) = (undone(on_time), undone(early));
+        // Arriving sooner is better.
+        let rank = |t: &Trip| (t.arrives_ms(), -t.sets_out_ms());
+        let best = on_time.iter().map(|t| rank(t).0).min();
+        // Early, setting out nearest the time is better; and only if it
+        // arrives sooner than any way that doesn't.
+        let soonest = on_time.iter().map(Trip::arrives_ms).min();
+        let ways = by_other_ferries(on_time, taken, rank, best);
+        let early = (early.into_iter())
+            .filter(|t| soonest.is_none_or(|ms| t.arrives_ms() <= ms - HELPS_BY_MS))
+            .collect();
+        let rank = |t: &Trip| (-t.sets_out_ms(), t.arrives_ms());
+        let early = by_other_ferries(early, &[], rank, Some(-query.ready_ms));
+        return with_nearest(ways, early);
     };
-    let trips: Vec<Trip> = (all_trips(inputs, query, true).into_iter())
-        .filter(|t| arrive_by_ms.is_none_or(|by| t.arrives_ms() <= by))
+    let trips = all_trips(inputs, query, true)
+        .into_iter()
+        .filter(|t| worth(t));
+    let (on_time, late): (Vec<Trip>, Vec<Trip>) = trips.partition(|t| t.arrives_ms() <= by);
+    let (on_time, late) = (undone(on_time), undone(late));
+    // By the time, setting out later is better.
+    let rank = |t: &Trip| (-t.sets_out_ms(), t.arrives_ms());
+    let best = on_time.iter().map(|t| rank(t).0).min();
+    // Late, arriving nearest the time is better; and only if it sets out
+    // later than any way that doesn't.
+    let last = on_time.iter().map(Trip::sets_out_ms).max();
+    let late = (late.into_iter())
+        .filter(|t| last.is_none_or(|ms| t.sets_out_ms() >= ms + HELPS_BY_MS))
         .collect();
-    let Some(best) = trips.iter().map(rank).min() else {
+    let ways = by_other_ferries(on_time, taken, rank, best);
+    let rank = |t: &Trip| (t.arrives_ms(), -t.sets_out_ms());
+    let late = by_other_ferries(late, &[], rank, Some(by));
+    with_nearest(ways, late)
+}
+
+/// Of `trips`, those no other outdoes: setting out as late or later,
+/// arriving as soon or sooner, for no more, by no more ferries, with no
+/// more driving, and better on one of them. So none that leaves earlier
+/// and gets there later for nothing (Bremerton to SeaTac by Point
+/// Defiance, Vashon and Southworth, when the Bremerton boat goes).
+fn undone(trips: Vec<Trip>) -> Vec<Trip> {
+    // An unknown fare is no saving.
+    let fare = |t: &Trip| t.fare_cents.unwrap_or(u32::MAX);
+    let key = |t: &Trip| {
+        let k = (-t.sets_out_ms(), t.arrives_ms(), fare(t), t.legs.len());
+        (k, t.drive_ms())
+    };
+    let outdoes = |a: &Trip, b: &Trip| {
+        let ((a, a_drive), (b, b_drive)) = (key(a), key(b));
+        (a, a_drive) != (b, b_drive)
+            && a.0 <= b.0
+            && a.1 <= b.1
+            && a.2 <= b.2
+            && a.3 <= b.3
+            && a_drive <= b_drive
+    };
+    let keep: Vec<bool> = (trips.iter())
+        .map(|t| !trips.iter().any(|other| outdoes(other, t)))
+        .collect();
+    (trips.into_iter().zip(keep))
+        .filter_map(|(t, keep)| keep.then_some(t))
+        .collect()
+}
+
+/// `ways` on time, and after them the nearest of `off` time (late or
+/// early, nearest first), or with none on time, the first few.
+fn with_nearest(mut ways: Vec<Trip>, off: Vec<Trip>) -> Vec<Trip> {
+    let room = if ways.is_empty() { MAX_ALTERNATES } else { 1 };
+    ways.extend(off.into_iter().take(room));
+    ways
+}
+
+/// Of `trips`, by ferries other than `taken`'s (any, without), the best (least `rank`)
+/// by each set of ferries, best first, ranked within
+/// `ALTERNATE_SLACK_MS` of `best` (none without it).
+fn by_other_ferries(
+    trips: Vec<Trip>,
+    taken: &[Vec<(u32, u32)>],
+    rank: impl Fn(&Trip) -> (i64, i64),
+    best: Option<i64>,
+) -> Vec<Trip> {
+    let Some(best) = best else {
         return Vec::new();
     };
     let mut by_ferries: HashMap<Vec<(u32, u32)>, Trip> = HashMap::new();
     for t in trips {
-        if rank(&t).0 - best.0 > ALTERNATE_SLACK_MS {
+        if rank(&t).0 - best > ALTERNATE_SLACK_MS {
             continue;
         }
         let ferries: Vec<(u32, u32)> = t.legs.iter().map(|l| (l.from, l.to)).collect();
@@ -588,6 +699,7 @@ fn trip(network: &Network, inputs: &Inputs, query: &Query, path: &[Taken]) -> Op
                         to: next.from,
                         ms: drive.ms,
                         rush: drive.rush,
+                        toll_cents: drive.toll_cents,
                     })
                 })
                 .flatten();
@@ -624,6 +736,7 @@ fn trip(network: &Network, inputs: &Inputs, query: &Query, path: &[Taken]) -> Op
                 to: first.from,
                 ms: drive.ms,
                 rush: drive.rush,
+                toll_cents: drive.toll_cents,
             })
         }
     };
@@ -639,12 +752,21 @@ fn trip(network: &Network, inputs: &Inputs, query: &Query, path: &[Taken]) -> Op
                 to: query.to,
                 ms: drive.ms,
                 rush: drive.rush,
+                toll_cents: drive.toll_cents,
             })
         }
     };
+    // The ferries' fares, and the drives' tolls.
+    let tolls: u32 = (connections.iter())
+        .filter_map(|c| c.drive.as_ref())
+        .chain(&start_drive)
+        .chain(&end_drive)
+        .map(|d| d.toll_cents)
+        .sum();
+    let fares: Option<u32> = legs.iter().map(|l| l.fare_cents).sum();
     Some(Trip {
         arrive_by_ms,
-        fare_cents: legs.iter().map(|l| l.fare_cents).sum(),
+        fare_cents: fares.map(|f| f + tolls),
         legs,
         connections,
         miss_chance,
@@ -707,7 +829,8 @@ pub struct Journey {
 /// least so long, or the last way back by the time given. A stay lasts
 /// until the car must be in line to go on. With `arrive_by_ms`, every way
 /// there that lands by then is tried, and the last few to leave are
-/// offered. `inputs` has the sailings of every day the journey may span.
+/// offered, last first (landing nearest the time). `inputs` has the
+/// sailings of every day the journey may span.
 pub fn journeys(
     inputs: &Inputs,
     query: &Query,
@@ -796,6 +919,7 @@ pub fn journeys(
         .collect();
     if arrive_by_ms.is_some() {
         found.drain(..found.len().saturating_sub(MAX_OPTIONS));
+        found.reverse();
     }
     found
 }
@@ -914,6 +1038,7 @@ mod tests {
                     Drive {
                         ms: 30 * MINUTE_MS,
                         rush: true,
+                        toll_cents: 0,
                     },
                 ),
                 (
@@ -921,6 +1046,7 @@ mod tests {
                     Drive {
                         ms: MINUTE_MS,
                         rush: false,
+                        toll_cents: 0,
                     },
                 ),
             ],
@@ -1131,6 +1257,142 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn counts_tolls_in_the_fare() {
+        use ferry_model::api::SEATAC;
+        // From 1 by boat to 2, then a tolled drive to the airport.
+        let rides = [ride("a", 1, "9:00", &[(2, "9:30")])];
+        let drives = |from: u32, _: i64| {
+            let d = |toll_cents| Drive {
+                ms: 30 * MINUTE_MS,
+                rush: false,
+                toll_cents,
+            };
+            match from {
+                2 => vec![(SEATAC, d(450))],
+                SEATAC => vec![(2, d(0))],
+                _ => Vec::new(),
+            }
+        };
+        let inputs = Inputs {
+            rides: &rides,
+            lead_min: &|_, _| 20,
+            lateness: &|_| Lateness::default(),
+            fare_cents: &|_, _, _| Some(1000),
+            drives: &drives,
+        };
+        let query = Query {
+            from: 1,
+            to: SEATAC,
+            ready_ms: at("8:00"),
+            mode: Mode::Car,
+            through: Vec::new(),
+        };
+        let trips = plan(&inputs, &query);
+        assert_eq!(trips[0].fare_cents, Some(1450));
+        assert_eq!(trips[0].end_drive.as_ref().unwrap().toll_cents, 450);
+    }
+
+    #[test]
+    fn offers_no_way_another_outdoes() {
+        // From 1, a boat to 2; or an hour's drive to 3 for a boat that
+        // sets out as soon and gets there later: no help, but for less.
+        let rides = [
+            ride("a", 1, "11:00", &[(2, "11:56")]),
+            ride("b", 3, "12:00", &[(2, "12:20")]),
+        ];
+        let drives = |from: u32, _: i64| match from {
+            1 => vec![(
+                3,
+                Drive {
+                    ms: 60 * MINUTE_MS,
+                    rush: false,
+                    toll_cents: 0,
+                },
+            )],
+            _ => Vec::new(),
+        };
+        let query = Query {
+            from: 1,
+            to: 2,
+            ready_ms: at("10:00"),
+            mode: Mode::Car,
+            through: Vec::new(),
+        };
+        let others = |b_cents: u32| {
+            let fare_cents =
+                move |from: u32, _: u32, _: i64| Some(if from == 3 { b_cents } else { 1000 });
+            let inputs = Inputs {
+                rides: &rides,
+                lead_min: &|_, _| 20,
+                lateness: &|_| Lateness::default(),
+                fare_cents: &fare_cents,
+                drives: &drives,
+            };
+            alternates(&inputs, &query, &[vec![(1, 2)]], None, None, &|_| true).len()
+        };
+        assert_eq!(others(1000), 0);
+        assert_eq!(others(800), 1);
+    }
+
+    #[test]
+    fn offers_other_ways_early_too() {
+        // From 1, boats to 2; or an hour's drive to 3, and boats from
+        // there, seldom, but cheaper.
+        let rides = [
+            ride("a", 1, "11:00", &[(2, "11:56")]),
+            ride("b", 3, "8:30", &[(2, "8:50")]),
+            ride("b", 3, "9:50", &[(2, "10:10")]),
+            ride("b", 3, "12:00", &[(2, "12:20")]),
+        ];
+        let drives = |from: u32, _: i64| match from {
+            1 => vec![(
+                3,
+                Drive {
+                    ms: 60 * MINUTE_MS,
+                    rush: false,
+                    toll_cents: 0,
+                },
+            )],
+            _ => Vec::new(),
+        };
+        let inputs = Inputs {
+            rides: &rides,
+            lead_min: &|_, _| 20,
+            lateness: &|_| Lateness::default(),
+            fare_cents: &|from, _, _| Some(if from == 3 { 800 } else { 1000 }),
+            drives: &drives,
+        };
+        let other = |after: &str, early: bool| {
+            let query = Query {
+                from: 1,
+                to: 2,
+                ready_ms: at(after),
+                mode: Mode::Car,
+                through: Vec::new(),
+            };
+            let from_ms = early.then(|| at(after) - ALTERNATE_SLACK_MS);
+            (alternates(&inputs, &query, &[vec![(1, 2)]], None, from_ms, &|_| true).iter())
+                .map(|t| (t.departs_ms(), t.sets_out_ms()))
+                .collect::<Vec<_>>()
+        };
+        // After 10:00: the 12:00 by 3, setting out at 10:40; then the
+        // 9:50, setting out at 8:30, early; not the 8:30, earlier still.
+        assert_eq!(
+            other("10:00", true),
+            [(at("12:00"), at("10:40")), (at("9:50"), at("8:30"))]
+        );
+        // Not asked to set out at a time: none early.
+        assert_eq!(other("10:00", false), [(at("12:00"), at("10:40"))]);
+        // After 12:10, none on time: early, the 11:00 boat from 1 (the
+        // cards' ferry, but a boat they don't offer), and the 12:00 by 3,
+        // both setting out at 10:40, the boat from 1 arriving sooner.
+        assert_eq!(
+            other("12:10", true),
+            [(at("11:00"), at("10:40")), (at("12:00"), at("10:40"))]
+        );
+    }
+
     /// Each round trip as when it leaves, when it comes back, and its stay
     /// (min).
     #[test]
@@ -1150,6 +1412,7 @@ mod tests {
             let d = |min: i64| Drive {
                 ms: min * MINUTE_MS,
                 rush: false,
+                toll_cents: 0,
             };
             match from {
                 2 => vec![(SEATAC, d(40)), (3, d(15))],
@@ -1240,12 +1503,80 @@ mod tests {
                 .map(|j| j.there[0].departs_ms() / 3_600_000)
                 .collect::<Vec<_>>()
         };
-        // The last five that land by 14:45: the 14:00's at 14:30.
-        assert_eq!(departs("14:45"), [10, 11, 12, 13, 14]);
+        // The last five that land by 14:45, last first: the 14:00's at
+        // 14:30.
+        assert_eq!(departs("14:45"), [14, 13, 12, 11, 10]);
         // By 14:29, not the 14:00.
-        assert_eq!(departs("14:29"), [9, 10, 11, 12, 13]);
+        assert_eq!(departs("14:29"), [13, 12, 11, 10, 9]);
         assert_eq!(departs("7:00"), [6]);
         assert!(departs("6:10").is_empty());
+    }
+
+    #[test]
+    fn offers_other_ways_late_too() {
+        // From 1, boats to 2; or an hour's drive to 3, and boats from
+        // there, seldom, but cheaper.
+        let rides = [
+            ride("a", 1, "11:10", &[(2, "12:06")]),
+            ride("a", 1, "12:20", &[(2, "13:16")]),
+            ride("b", 3, "9:30", &[(2, "9:50")]),
+            ride("b", 3, "12:00", &[(2, "12:20")]),
+            ride("b", 3, "13:50", &[(2, "14:10")]),
+            ride("b", 3, "16:00", &[(2, "16:20")]),
+        ];
+        let drives = |from: u32, _: i64| match from {
+            1 => vec![(
+                3,
+                Drive {
+                    ms: 60 * MINUTE_MS,
+                    rush: false,
+                    toll_cents: 0,
+                },
+            )],
+            _ => Vec::new(),
+        };
+        let inputs = Inputs {
+            rides: &rides,
+            lead_min: &|_, _| 20,
+            lateness: &|_| Lateness::default(),
+            fare_cents: &|from, _, _| Some(if from == 3 { 800 } else { 1000 }),
+            drives: &drives,
+        };
+        let query = Query {
+            from: 1,
+            to: 2,
+            ready_ms: at("3:00"),
+            mode: Mode::Car,
+            through: Vec::new(),
+        };
+        let other = |by: &str| {
+            (alternates(
+                &inputs,
+                &query,
+                &[vec![(1, 2)]],
+                Some(at(by)),
+                None,
+                &|_| true,
+            )
+            .iter())
+            .map(|t| (t.departs_ms(), t.arrives_ms()))
+            .collect::<Vec<_>>()
+        };
+        // By 14:00, the 12:20 sets out at 12:00, and the 12:00 by 3 at
+        // 10:40, in time and soon enough to offer; then the 13:50 by 3,
+        // 10 minutes late.
+        assert_eq!(
+            other("14:00"),
+            [(at("12:00"), at("12:20")), (at("13:50"), at("14:10"))]
+        );
+        // By 14:10 the 13:50 is on time, and the 16:00 too late to offer.
+        assert_eq!(other("14:10"), [(at("13:50"), at("14:10"))]);
+        // By 12:10, the 11:10 sets out at 10:50, and the 9:30 by 3 at
+        // 8:10, too soon to offer: none other is on time. Late, the 12:20
+        // boat from 1 (the cards' ferry), setting out at 12:00; not the
+        // 12:00 by 3, which sets out at 10:40, before the 11:10, and
+        // arrives later: no help.
+        assert_eq!(other("12:10"), [(at("12:20"), at("13:16"))]);
     }
 
     fn round_with(rides: &[Ride], after: &str, stay: Stay) -> Vec<String> {
@@ -1428,7 +1759,8 @@ mod tests {
             rides: &rides,
             lead_min: &|_, _| 30,
             lateness: &|_| Lateness::default(),
-            fare_cents: &|_, _, _| Some(1000),
+            // Southworth's boats cost less, as they do.
+            fare_cents: &|from, _, _| Some(if from == 20 { 800 } else { 1000 }),
             drives: &drives,
         };
         let query = Query {
@@ -1453,8 +1785,10 @@ mod tests {
         let trips = plan(&inputs, &from_airport);
         println!("from SeaTac: {:?}", shape(&trips));
         assert!(!trips.is_empty());
-        // Bremerton to Seattle: the boat, and other ways by driving to
-        // Bainbridge, or to Southworth for Fauntleroy and on by road.
+        // Bremerton to Seattle: the boat, and another way, cheaper: a
+        // drive to Southworth, Fauntleroy's boat, and on by road. Not by
+        // Bainbridge, which with these boats sets out sooner and gets there
+        // later, for as much.
         let direct = Query {
             from: 4,
             to: 7,
@@ -1464,20 +1798,19 @@ mod tests {
         let taken: Vec<Vec<(u32, u32)>> = (main.iter())
             .map(|t| t.legs.iter().map(|l| (l.from, l.to)).collect())
             .collect();
-        let others = alternates(&inputs, &direct, &taken, None);
+        let others = alternates(&inputs, &direct, &taken, None, None, &|_| true);
         let ferries: Vec<Vec<(u32, u32)>> = (others.iter())
             .map(|t| t.legs.iter().map(|l| (l.from, l.to)).collect())
             .collect();
         println!("other ways: {:?}", shape(&others));
-        assert!(ferries.contains(&vec![(3, 7)]), "{ferries:?}");
+        assert!(!ferries.contains(&vec![(3, 7)]), "{ferries:?}");
         assert!(ferries.contains(&vec![(20, 9)]), "{ferries:?}");
         assert!(others.len() <= MAX_ALTERNATES && !ferries.contains(&vec![(4, 7)]));
-        let by_bainbridge = &others[ferries.iter().position(|f| f == &vec![(3, 7)]).unwrap()];
-        assert_eq!(
-            by_bainbridge.start_drive.as_ref().map(|d| (d.from, d.to)),
-            Some((4, 3))
-        );
         let by_southworth = &others[ferries.iter().position(|f| f == &vec![(20, 9)]).unwrap()];
+        assert_eq!(
+            by_southworth.start_drive.as_ref().map(|d| (d.from, d.to)),
+            Some((4, 20))
+        );
         assert_eq!(
             by_southworth.end_drive.as_ref().map(|d| (d.from, d.to)),
             Some((9, 7))

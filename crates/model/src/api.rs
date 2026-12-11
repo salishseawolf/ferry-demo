@@ -640,7 +640,9 @@ pub struct PlanOption {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlanTrip {
-    /// When to be at the first terminal.
+    /// When to be at the first terminal. A way by road alone has no legs:
+    /// only its `start_drive`, from end to end, arriving at this, and
+    /// setting out (`departs_ms`) as it starts.
     pub arrive_by_ms: i64,
     /// The first boat's departure.
     pub departs_ms: i64,
@@ -715,6 +717,10 @@ pub struct PlanDrive {
     /// Padded for a busy time: weekday commutes, Friday afternoons,
     /// weekend days, holidays.
     pub rush: bool,
+    /// Its toll (the Tacoma Narrows Bridge's, eastbound), counted in the
+    /// trip's fare.
+    #[serde(default)]
+    pub toll_cents: u32,
 }
 
 /// Where a trip may go that isn't a WSF terminal, by an id clear of

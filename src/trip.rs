@@ -3,6 +3,8 @@
 //! them (the day, when to set out, coming back, who's going), and the ways
 //! to go the server offers (`/plan`), as the details show them.
 
+use std::borrow::Cow;
+
 use ferry_model::api::{
     NOT_READY, Plan, PlanConnection, PlanDrive, PlanLeg, PlanOption, PlanTrip, SEATAC, Vehicle,
 };
@@ -84,6 +86,10 @@ pub struct TripForm {
     pub adults: u32,
     pub seniors: u32,
     pub youth: u32,
+    /// Ferries first: the first card is the way chosen at first. Without,
+    /// driving all the way is, where it does best (`default_way`). Only
+    /// the app's: not asked of the server, but kept in a shared link.
+    pub ferries_first: bool,
 }
 
 impl Default for TripForm {
@@ -103,6 +109,7 @@ impl Default for TripForm {
             adults: 0,
             seniors: 0,
             youth: 0,
+            ferries_first: true,
         }
     }
 }
@@ -212,7 +219,14 @@ impl TripForm {
             form.set(&format!("stop:{at}"), terminal);
             form.set(&format!("stay:{at}"), stay);
         }
-        for name in ["date", "after", "arrive_by", "vehicle", "senior_driver"] {
+        for name in [
+            "date",
+            "after",
+            "arrive_by",
+            "vehicle",
+            "senior_driver",
+            "ferries_first",
+        ] {
             if let Some(value) = get(name) {
                 form.set(name, value);
             }
@@ -236,12 +250,17 @@ impl TripForm {
         form
     }
 
-    /// The link fragment to share the choices (`#trip?…`), and with `way`,
-    /// the plan for them with that way to go chosen.
-    pub fn share(&self, way: Option<usize>) -> String {
+    /// The link fragment to share the choices (`#trip?…`), and planned,
+    /// the plan for them, with the way to go chosen if one was.
+    pub fn share(&self, shared: Shared) -> String {
         let mut fragment = format!("trip?{}", self.query());
-        if let Some(way) = way {
-            fragment += &format!("&plan=1&way={way}");
+        if !self.ferries_first {
+            fragment += "&ferries_first=false";
+        }
+        match shared {
+            Shared::Choices => {}
+            Shared::Plan => fragment += "&plan=1",
+            Shared::Way(way) => fragment += &format!("&plan=1&way={way}"),
         }
         fragment
     }
@@ -411,6 +430,7 @@ impl TripForm {
                 }
             }
             ("senior_driver", _) => self.senior_driver = value == "true",
+            ("ferries_first", _) => self.ferries_first = value != "false",
             ("adults", _) => self.adults = count(value).unwrap_or(self.adults),
             ("seniors", _) => self.seniors = count(value).unwrap_or(self.seniors),
             ("youth", _) => self.youth = count(value).unwrap_or(self.youth),
@@ -473,17 +493,31 @@ impl TripForm {
     }
 }
 
+/// What a shared trip's link has of its plan: none, just the choices; the
+/// plan, its way to go chosen as at first (`default_way`); or a way to go
+/// someone chose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shared {
+    Choices,
+    Plan,
+    Way(usize),
+}
+
 /// A shared trip's link fragment (`TripForm::share`, with or without its
-/// `#`): the choices, and whether it was planned, with which way to go.
-pub fn shared(fragment: &str) -> Option<(TripForm, Option<usize>)> {
+/// `#`): the choices, and what it has of the plan.
+pub fn shared(fragment: &str) -> Option<(TripForm, Shared)> {
     let query = fragment.trim_start_matches('#').strip_prefix("trip?")?;
     let form = TripForm::from_query(query);
     let value =
         |name: &str| (query.split('&')).find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
-    let way = value("plan")
-        .filter(|p| *p == "1")
-        .map(|_| value("way").and_then(|w| w.parse().ok()).unwrap_or(0));
-    Some((form, way))
+    let planned = value("plan") == Some("1");
+    let way = value("way").and_then(|w| w.parse().ok());
+    let shared = match (planned, way) {
+        (false, _) => Shared::Choices,
+        (true, None) => Shared::Plan,
+        (true, Some(way)) => Shared::Way(way),
+    };
+    Some((form, shared))
 }
 
 /// `%`-escapes undone (a link may come back with its `:` and `,` escaped);
@@ -569,8 +603,18 @@ pub struct OptionView {
     /// "2 ferries · 1 drive · $33.25", for those who can't see the
     /// timeline.
     pub summary: String,
-    /// Another way that costs less than any of the ways listed first.
-    pub cheaper: bool,
+    /// The way that costs least of all those shown (ties share it), where
+    /// not all cost the same; by road alone, its toll or nothing.
+    pub cheapest: bool,
+    /// The ferry way that costs least, where driving is cheapest of all
+    /// (and the ferry ways don't all cost the same).
+    pub cheapest_ferry: bool,
+    /// Another way that arrives after the time asked (offered only when
+    /// none is on time): by how much, "10 min late".
+    pub late: Option<String>,
+    /// Another way that sets out before the time asked (offered only
+    /// when the time was asked): by how much, "20 min early".
+    pub early: Option<String>,
     /// What it does best of the ways shown ("Quickest", "Less driving"),
     /// from its `stats` (see `badges`).
     pub badges: Vec<&'static str>,
@@ -762,11 +806,16 @@ pub fn view(
             };
         }
         Loaded::Here(plan) => {
+            let plan = &*arranged(plan, form);
             view.first_date = Some(plan.today.clone());
             view.last_date = plan.published_thru.clone();
             let asked_day = (words.day)(plan.ready_ms as f64);
             view.options = (plan.options.iter())
-                .map(|o| option(o, &(words.name)(plan.to), &asked_day, words))
+                .map(|o| OptionView {
+                    // Driving first (`arranged`) says so.
+                    via: by_road(o).then(|| "By road".to_string()),
+                    ..option(o, &(words.name)(plan.to), &asked_day, words)
+                })
                 .collect();
             view.alternates = (plan.alternates.iter())
                 .map(|o| OptionView {
@@ -774,10 +823,34 @@ pub fn view(
                     ..option(o, &(words.name)(plan.to), &asked_day, words)
                 })
                 .collect();
-            // Another way that costs less than any listed first.
-            let least = plan.options.iter().filter_map(|o| o.fare_cents).min();
+            // The way that costs least of all those shown; and where
+            // that's driving, the ferry way that costs least too.
+            let ways: Vec<&PlanOption> = plan.options.iter().chain(&plan.alternates).collect();
+            let cheapest = least_of(&ways);
+            let road_cheapest = (ways.iter().zip(&cheapest)).any(|(o, &c)| c && by_road(o));
+            let ferries: Vec<&PlanOption> = ways.iter().copied().filter(|o| !by_road(o)).collect();
+            let mut cheapest_ferry = least_of(&ferries).into_iter();
+            let views = view.options.iter_mut().chain(view.alternates.iter_mut());
+            for ((view, way), cheapest) in views.zip(&ways).zip(cheapest) {
+                view.cheapest = cheapest;
+                if !by_road(way) {
+                    let least = cheapest_ferry.next().unwrap_or(false);
+                    view.cheapest_ferry = road_cheapest && least;
+                }
+            }
             for (view, other) in view.alternates.iter_mut().zip(&plan.alternates) {
-                view.cheaper = matches!((other.fare_cents, least), (Some(f), Some(l)) if f < l);
+                // After the time asked: by how much.
+                let arrives_ms = other.there.last().map(|t| t.arrives_ms);
+                if let (Some(by), Some(at)) = (plan.arrive_by_ms, arrives_ms) {
+                    view.late = (at > by).then(|| format!("{} late", duration(at - by)));
+                }
+                // Before the time asked to set out: by how much.
+                let sets_out = other.there.first().map(sets_out_ms);
+                if let (None, Some(at)) = (plan.arrive_by_ms, sets_out) {
+                    let ready_ms = plan.ready_ms;
+                    view.early =
+                        (at < ready_ms).then(|| format!("{} early", duration(ready_ms - at)));
+                }
             }
             // What each way does best of all those shown.
             let stats: Vec<WayStats> = (view.options.iter().chain(&view.alternates))
@@ -877,8 +950,11 @@ fn twenty_four(hour: u32, minute: u32, pm: bool) -> String {
 }
 
 /// "By Bainbridge Island", "By Southworth and Fauntleroy": the terminals
-/// a way goes by, but its ends.
+/// a way goes by, but its ends; or "By road", with no ferry.
 fn via(o: &PlanOption, plan: &Plan, words: &Words) -> Option<String> {
+    if o.there.iter().all(|t| t.legs.is_empty()) {
+        return Some("By road".into());
+    }
     let mut by: Vec<u32> = Vec::new();
     for leg in o.there.iter().flat_map(|t| &t.legs) {
         for t in [leg.from, leg.to] {
@@ -893,6 +969,61 @@ fn via(o: &PlanOption, plan: &Plan, words: &Words) -> Option<String> {
         [] => format!("By {last}"),
         _ => format!("By {} and {last}", rest.join(", ")),
     })
+}
+
+/// `plan` as its ways are listed for `form`: as the server gave them; or
+/// without ferries first, driving all the way moved to the front of the
+/// cards (so chosen at first) where it does best of the ways on time (not
+/// those leaving early or arriving late): arriving soonest, or by an
+/// arrive-by, setting out last.
+pub fn arranged<'a>(plan: &'a Plan, form: &TripForm) -> Cow<'a, Plan> {
+    let road = plan.alternates.iter().position(by_road);
+    let (Some(road), false) = (road, form.ferries_first) else {
+        return Cow::Borrowed(plan);
+    };
+    // Better first: arriving sooner, or setting out later.
+    let rank = |o: &PlanOption| {
+        let (first, last) = (o.there.first(), o.there.last());
+        let sets_out = first.map_or(0, sets_out_ms);
+        let arrives = last.map_or(i64::MAX, |t| t.arrives_ms);
+        match plan.arrive_by_ms {
+            None => (arrives, -sets_out),
+            Some(_) => (-sets_out, arrives),
+        }
+    };
+    let on_time = |o: &PlanOption| {
+        let (first, last) = (o.there.first(), o.there.last());
+        match plan.arrive_by_ms {
+            None => first.is_some_and(|t| sets_out_ms(t) >= plan.ready_ms),
+            Some(by) => last.is_some_and(|t| t.arrives_ms <= by),
+        }
+    };
+    let ways = plan.options.iter().chain(&plan.alternates);
+    let best = ways.filter(|o| on_time(o)).map(rank).min();
+    if best != Some(rank(&plan.alternates[road])) {
+        return Cow::Borrowed(plan);
+    }
+    let mut plan = plan.clone();
+    let way = plan.alternates.remove(road);
+    plan.options.insert(0, way);
+    Cow::Owned(plan)
+}
+
+/// Of `ways`, those that cost least, where they don't all cost the same:
+/// a way's fare, or by road alone its toll (or nothing); an unknown fare
+/// is never least.
+fn least_of(ways: &[&PlanOption]) -> Vec<bool> {
+    let cost = |o: &PlanOption| o.fare_cents.or(by_road(o).then_some(0));
+    let least = ways.iter().filter_map(|o| cost(o)).min();
+    let most = ways.iter().map(|o| cost(o).unwrap_or(u32::MAX)).max();
+    (ways.iter())
+        .map(|o| least < most && cost(o).is_some() && cost(o) == least)
+        .collect()
+}
+
+/// Whether way `o` drives all the way, with no ferry.
+fn by_road(o: &PlanOption) -> bool {
+    o.there.iter().all(|t| t.legs.is_empty())
 }
 
 /// Way `i` of a plan: of its options, then of its other ways.
@@ -971,10 +1102,10 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
     };
     let trips: Vec<&PlanTrip> = o.there.iter().chain(&o.back).collect();
     let ferries: usize = trips.iter().map(|t| t.legs.len()).sum();
-    let mut summary = vec![if ferries == 1 {
-        "1 ferry".to_string()
-    } else {
-        format!("{ferries} ferries")
+    let mut summary = vec![match ferries {
+        0 => "No ferry".to_string(),
+        1 => "1 ferry".to_string(),
+        n => format!("{n} ferries"),
     }];
     // Between boats, and to or from the airport.
     let drives: usize = (trips.iter())
@@ -988,8 +1119,16 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
         1 => summary.push("1 drive".into()),
         n => summary.push(format!("{n} drives")),
     }
-    let fare = o.fare_cents.map(dollars);
-    summary.push(fare.clone().unwrap_or_else(|| "fare unknown".into()));
+    // By road alone, no ferry fare: only a toll, if any.
+    let fare = match (ferries, o.fare_cents) {
+        (0, None) => Some("No ferry".to_string()),
+        (_, cents) => cents.map(dollars),
+    };
+    match (ferries, &fare) {
+        (0, Some(toll)) if o.fare_cents.is_some() => summary.push(format!("{toll} toll")),
+        (0, _) => {}
+        (_, fare) => summary.push(fare.clone().unwrap_or_else(|| "fare unknown".into())),
+    }
     let risky = o.miss_chance.is_some_and(|p| p >= SMALL_CHANCE);
     let risk = (o.miss_chance)
         .filter(|_| risky)
@@ -1013,13 +1152,13 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
         text: format!("At {at} {}", (words.clock)(ms as f64)),
         details: Vec::new(),
     };
-    // Where a trip ends: off its last boat, or driven on.
+    // Where a trip ends: off its last boat, or driven on (or by road
+    // alone, driven there).
     let end = |t: &PlanTrip| {
-        let at = t
-            .end_drive
-            .as_ref()
-            .map_or(t.legs[t.legs.len() - 1].to, |d| d.to);
-        (words.name)(at)
+        let at = (t.end_drive.as_ref().map(|d| d.to))
+            .or(t.legs.last().map(|l| l.to))
+            .or(t.start_drive.as_ref().map(|d| d.to));
+        at.map_or_else(String::new, words.name)
     };
     out.push(arrive(&end(there_end), there_end.arrives_ms));
     let mut back = (o.back.as_ref()).map_or_else(Vec::new, |b| steps(b, true, words));
@@ -1075,7 +1214,10 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
         marks,
         fare,
         summary: summary.join(" · "),
-        cheaper: false,
+        cheapest: false,
+        cheapest_ferry: false,
+        late: None,
+        early: None,
         badges: Vec::new(),
         duration: duration(stats.span_ms),
         stats,
@@ -1210,10 +1352,10 @@ fn push_span(spans: &mut Vec<Span>, kind: SpanKind, from_ms: i64, to_ms: i64, la
 /// stop's), then each ferry and each change between.
 fn steps(trip: &PlanTrip, first: bool, words: &Words) -> Vec<Step> {
     let (name, clock) = (words.name, words.clock);
-    let start = &trip.legs[0];
     let verb = if first { "Be at" } else { "Back in line at" };
     let mut steps = Vec::new();
-    // From the airport: leave it, and drive to the first terminal.
+    // From the airport: leave it, and drive to the first terminal (or by
+    // road alone, all the way).
     if let Some(d) = &trip.start_drive {
         let leave_ms = trip.arrive_by_ms - d.ms;
         steps.push(Step {
@@ -1223,6 +1365,9 @@ fn steps(trip: &PlanTrip, first: bool, words: &Words) -> Vec<Step> {
         });
         steps.push(drive(d, words));
     }
+    let Some(start) = trip.legs.first() else {
+        return steps;
+    };
     steps.push(Step {
         kind: StepKind::Start,
         text: format!(
@@ -1275,16 +1420,25 @@ fn ferry(leg: &PlanLeg, words: &Words) -> Step {
     }
 }
 
-/// "Drive to Mukilteo, about 50 min (busy time)", to the nearest 5
-/// minutes.
+/// "Drive to Mukilteo, about 50 min (busy)", to the nearest 5 minutes,
+/// and its toll: "· $4.50 toll".
 fn drive(d: &PlanDrive, words: &Words) -> Step {
     let five_ms = 5 * 60_000;
     let about = duration((d.ms + five_ms / 2) / five_ms * five_ms);
     let busy = if d.rush { " (busy)" } else { "" };
+    let mut text = format!("Drive to {}, about {about}{busy}", (words.name)(d.to));
+    let mut details = Vec::new();
+    if d.toll_cents > 0 {
+        text += &format!(" · {} toll", dollars(d.toll_cents));
+        details.push(
+            "Tacoma Narrows Bridge, eastbound, at the booth ($4.50 with a Good To Go! pass, $6.50 by mail)"
+                .to_string(),
+        );
+    }
     Step {
         kind: StepKind::Drive,
-        text: format!("Drive to {}, about {about}{busy}", (words.name)(d.to)),
-        details: Vec::new(),
+        text,
+        details,
     }
 }
 
@@ -1635,6 +1789,7 @@ mod tests {
             to: 20,
             ms: 23 * 60_000,
             rush: true,
+            toll_cents: 0,
         });
         let plan = plan_of(vec![PlanOption {
             miss_chance: Some(0.0),
@@ -1711,7 +1866,10 @@ mod tests {
         assert!(!form.set("stay_hours", "0"));
         assert!(form.set("return", "straight"));
         assert!(form.url().unwrap().ends_with("&stay_min=0"));
-        assert_eq!(shared(&form.share(None)).unwrap().0.back, Return::Straight);
+        assert_eq!(
+            shared(&form.share(Shared::Choices)).unwrap().0.back,
+            Return::Straight
+        );
         assert!(form.set("return", "stay"));
         assert!(form.set("stay_hours", "1"));
         // No map click for To.
@@ -1751,7 +1909,10 @@ mod tests {
         assert!(form.pick(12));
         assert_eq!(form.to, Some(12));
         // And shared by link.
-        assert_eq!(shared(&form.share(None)).unwrap().0.origin(), Some(SEATAC));
+        assert_eq!(
+            shared(&form.share(Shared::Choices)).unwrap().0.origin(),
+            Some(SEATAC)
+        );
         // A way from the airport starts on leaving it: 30 minutes before
         // being in line at Fauntleroy by 7:55.
         let mut there = two_boats();
@@ -1760,6 +1921,7 @@ mod tests {
             to: 9,
             ms: 30 * 60_000,
             rush: false,
+            toll_cents: 0,
         });
         let plan = plan_of(vec![PlanOption {
             miss_chance: Some(0.0),
@@ -1785,6 +1947,7 @@ mod tests {
             to: SEATAC,
             ms: 25 * 60_000,
             rush: false,
+            toll_cents: 0,
         });
         let mut back = two_boats();
         back.arrive_by_ms = 15 * 60 * 60_000;
@@ -1793,6 +1956,7 @@ mod tests {
             to: 9,
             ms: 30 * 60_000,
             rush: true,
+            toll_cents: 0,
         });
         let plan = plan_of(vec![PlanOption {
             miss_chance: Some(0.0),
@@ -1845,25 +2009,32 @@ mod tests {
         form.set("senior_driver", "true");
         form.set("adults", "2");
         // Every choice comes back.
-        let link = form.share(None);
+        let link = form.share(Shared::Choices);
         assert!(link.starts_with("trip?from=9&to=20&via=22:90&date=2026-12-24"));
-        assert_eq!(shared(&link), Some((form.clone(), None)));
+        assert_eq!(shared(&link), Some((form.clone(), Shared::Choices)));
         assert_eq!(
-            shared(&format!("#{}", form.share(Some(2)))),
-            Some((form.clone(), Some(2)))
+            shared(&format!("#{}", form.share(Shared::Way(2)))),
+            Some((form.clone(), Shared::Way(2)))
         );
+        // Planned, with the way to go as at first: no way in it.
+        let planned = form.share(Shared::Plan);
+        assert!(planned.ends_with("&plan=1"), "{planned}");
+        assert_eq!(shared(&planned), Some((form.clone(), Shared::Plan)));
         // Back by a time, and to the airport.
         form.set("return", "back_by");
         form.set("back_by", "19:30");
         form.set("to_airport", "");
         // Not the terminal kept for switching back: just what's planned.
         form.to = None;
-        assert_eq!(shared(&form.share(Some(0))), Some((form.clone(), Some(0))));
+        assert_eq!(
+            shared(&form.share(Shared::Way(0))),
+            Some((form.clone(), Shared::Way(0)))
+        );
         // Part made: just from.
         let mut part = TripForm::default();
         part.set("from", "12");
-        assert_eq!(part.share(None), "trip?from=12");
-        assert_eq!(shared("trip?from=12"), Some((part, None)));
+        assert_eq!(part.share(Shared::Choices), "trip?from=12");
+        assert_eq!(shared("trip?from=12"), Some((part, Shared::Choices)));
         // Escaped, and junk left out.
         let (escaped, _) =
             shared("trip?from=9&to=20&via=22%3A60%2C8&after=09%3A30&x=1&adults=lots").unwrap();
@@ -1911,8 +2082,8 @@ mod tests {
     }
 
     #[test]
-    fn marks_a_cheaper_other_way() {
-        // The listed way is $20; another for $10 is cheaper, one for $25
+    fn marks_the_cheapest_way() {
+        // The listed way is $20; another for $10 is cheapest, one for $25
         // not.
         let mut plan = plan();
         let other = |cents| PlanOption {
@@ -1925,9 +2096,239 @@ mod tests {
         };
         plan.alternates = vec![other(1000), other(2500)];
         let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
-        let cheaper: Vec<bool> = view.alternates.iter().map(|o| o.cheaper).collect();
-        assert_eq!(cheaper, [true, false]);
-        assert!(!view.options[0].cheaper);
+        let cheapest: Vec<bool> = view.alternates.iter().map(|o| o.cheapest).collect();
+        assert_eq!(cheapest, [true, false]);
+        assert!(!view.options[0].cheapest);
+        // The card for $10 too: both cheapest, and the first card may be.
+        plan.options[0].fare_cents = Some(1000);
+        let view = super::view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        assert!(view.options[0].cheapest && view.alternates[0].cheapest);
+        // All alike: none is.
+        plan.alternates = vec![other(1000)];
+        let view = super::view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        assert!(!view.options[0].cheapest && !view.alternates[0].cheapest);
+        // Driving, free, is cheapest: then the ferry way that costs least
+        // (the other way's $10, under the card's $20) is cheapest by ferry.
+        plan.options[0].fare_cents = Some(2000);
+        let mut road = other(0);
+        road.fare_cents = None;
+        road.there[0].legs.clear();
+        road.there[0].connections.clear();
+        road.there[0].start_drive = Some(PlanDrive {
+            from: plan.from,
+            to: plan.to,
+            ms: 50 * 60_000,
+            rush: false,
+            toll_cents: 0,
+        });
+        plan.alternates = vec![other(1000), road];
+        let view = super::view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        let badges = |o: &OptionView| (o.cheapest, o.cheapest_ferry);
+        let all: Vec<_> = view
+            .options
+            .iter()
+            .chain(&view.alternates)
+            .map(badges)
+            .collect();
+        assert_eq!(all, [(false, false), (false, true), (true, false)]);
+        // The ferry ways all alike: none is cheapest by ferry.
+        plan.options[0].fare_cents = Some(1000);
+        let view = super::view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        assert!(!view.alternates[0].cheapest_ferry && view.alternates[1].cheapest);
+    }
+
+    #[test]
+    fn marks_another_way_late() {
+        // Asked to arrive 10 minutes before another way does: it's late.
+        let mut plan = plan();
+        let other = PlanOption {
+            miss_chance: None,
+            fare_cents: Some(1000),
+            there: vec![two_boats()],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        };
+        let arrives_ms = other.there[0].arrives_ms;
+        plan.alternates = vec![other];
+        plan.arrive_by_ms = Some(arrives_ms - 10 * 60_000);
+        let late = |plan: &Plan| {
+            let view = view(&chosen(), known(), 0, Some(Loaded::Here(plan)), &WORDS);
+            (
+                view.options[0].late.clone(),
+                view.alternates[0].late.clone(),
+            )
+        };
+        assert_eq!(late(&plan), (None, Some("10 min late".into())));
+        // By then, on time.
+        plan.arrive_by_ms = Some(arrives_ms);
+        assert_eq!(late(&plan), (None, None));
+    }
+
+    #[test]
+    fn marks_another_way_early() {
+        // Asked to set out 20 minutes after another way does: it's early.
+        let mut plan = plan();
+        let other = PlanOption {
+            miss_chance: None,
+            fare_cents: Some(1000),
+            there: vec![two_boats()],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        };
+        let sets_out = sets_out_ms(&other.there[0]);
+        plan.alternates = vec![other];
+        plan.ready_ms = sets_out + 20 * 60_000;
+        let early = |plan: &Plan| {
+            let view = view(&chosen(), known(), 0, Some(Loaded::Here(plan)), &WORDS);
+            (
+                view.alternates[0].early.clone(),
+                view.alternates[0].late.clone(),
+            )
+        };
+        assert_eq!(early(&plan), (Some("20 min early".into()), None));
+        // From then, on time.
+        plan.ready_ms = sets_out;
+        assert_eq!(early(&plan), (None, None));
+        // With an arrive-by, setting out is the planner's to choose.
+        plan.ready_ms = sets_out + 20 * 60_000;
+        plan.arrive_by_ms = Some(plan.alternates[0].there[0].arrives_ms);
+        assert_eq!(early(&plan), (None, None));
+    }
+
+    #[test]
+    fn lists_the_road_first_only_without_ferries_first() {
+        // The two boats: in line 7:55, there 9:40. Driving, setting out at
+        // `sets_out` (min) for `min` minutes.
+        let road = |sets_out: i64, min: i64| PlanOption {
+            miss_chance: None,
+            fare_cents: None,
+            there: vec![PlanTrip {
+                arrive_by_ms: (sets_out + min) * 60_000,
+                departs_ms: sets_out * 60_000,
+                arrives_ms: (sets_out + min) * 60_000,
+                start_drive: Some(PlanDrive {
+                    from: 9,
+                    to: 20,
+                    ms: min * 60_000,
+                    rush: false,
+                    toll_cents: 0,
+                }),
+                end_drive: None,
+                wait_ms: 0,
+                miss_chance: None,
+                fare_cents: None,
+                legs: vec![],
+                connections: vec![],
+            }],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        };
+        let mut plan = plan();
+        let mut form = chosen();
+        // The cards, then the other ways, as listed: by road or ferry.
+        let listed = |plan: &Plan, form: &TripForm| {
+            let plan = arranged(plan, form);
+            let roads = |ways: &[PlanOption]| ways.iter().map(by_road).collect::<Vec<_>>();
+            (roads(&plan.options), roads(&plan.alternates))
+        };
+        // There at 9:00 by road: soonest, but ferries come first.
+        plan.alternates = vec![road(7 * 60 + 55, 65)];
+        assert_eq!(listed(&plan, &form), (vec![false], vec![true]));
+        // Without: driving is the first card, the boats the second.
+        form.set("ferries_first", "false");
+        assert_eq!(listed(&plan, &form), (vec![true, false], vec![]));
+        let view = view(&form, known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        assert_eq!(view.options[0].via.as_deref(), Some("By road"));
+        assert_eq!((view.options[1].via.as_deref(), view.chosen), (None, 0));
+        assert!(view.options[0].cheapest && view.alternates.is_empty());
+        // There at 10:00 by road: the boats are sooner.
+        plan.alternates = vec![road(7 * 60 + 55, 125)];
+        assert_eq!(listed(&plan, &form), (vec![false], vec![true]));
+        // There at 9:00 by road, and asked to set out at 7:55: a way
+        // leaving early that's there sooner doesn't count.
+        plan.ready_ms = (7 * 60 + 55) * 60_000;
+        let mut early = plan.options[0].clone();
+        early.there[0].arrive_by_ms -= 60 * 60_000;
+        early.there[0].arrives_ms = (8 * 60 + 30) * 60_000;
+        plan.alternates = vec![early, road(7 * 60 + 55, 65)];
+        assert_eq!(listed(&plan, &form), (vec![true, false], vec![false]));
+        // By 9:40: driving sets out at 8:35, later than the boats' 7:55.
+        plan.arrive_by_ms = Some((9 * 60 + 40) * 60_000);
+        plan.alternates = vec![road(8 * 60 + 35, 65)];
+        assert_eq!(listed(&plan, &form), (vec![true, false], vec![]));
+        // Kept in a shared link, but not asked of the server.
+        let link = form.share(Shared::Plan);
+        assert!(link.contains("ferries_first=false"), "{link}");
+        assert!(!form.url().unwrap().contains("ferries_first"));
+        let (back, plan) = shared(&format!("#{link}")).unwrap();
+        assert!(!back.ferries_first && plan == Shared::Plan);
+        assert!(TripForm::default().ferries_first);
+    }
+
+    #[test]
+    fn offers_a_way_by_road() {
+        // Driving all the way: no ferry, nor fare, nor a terminal to be at.
+        let mut plan = plan();
+        let (from, to) = (plan.from, plan.to);
+        let arrives_ms = 10 * 60 * 60_000;
+        plan.alternates = vec![PlanOption {
+            miss_chance: None,
+            fare_cents: None,
+            there: vec![PlanTrip {
+                arrive_by_ms: arrives_ms,
+                departs_ms: arrives_ms - 50 * 60_000,
+                arrives_ms,
+                start_drive: Some(PlanDrive {
+                    from,
+                    to,
+                    ms: 50 * 60_000,
+                    rush: false,
+                    toll_cents: 0,
+                }),
+                end_drive: None,
+                wait_ms: 0,
+                miss_chance: None,
+                fare_cents: None,
+                legs: vec![],
+                connections: vec![],
+            }],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        }];
+        let view = view(&chosen(), known(), 1, Some(Loaded::Here(&plan)), &WORDS);
+        let road = &view.alternates[0];
+        assert_eq!(road.via.as_deref(), Some("By road"));
+        assert_eq!(road.fare.as_deref(), Some("No ferry"));
+        assert_eq!(road.summary, "No ferry · 1 drive");
+        assert_eq!(road.duration, "50 min");
+        let kinds: Vec<StepKind> = road.out.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [StepKind::Start, StepKind::Drive, StepKind::Arrive]);
+        // Free, against the boats' fares: cheapest.
+        assert!(road.cheapest && road.late.is_none() && road.early.is_none());
+        assert_eq!(lit_drives(&plan, 1), [(from, to)]);
+        assert!(lit_pairs(&plan, 1).is_empty());
+        // Tolled: its fare is the toll, said so, and still cheapest.
+        let road = &mut plan.alternates[0];
+        road.fare_cents = Some(450);
+        road.there[0].start_drive.as_mut().unwrap().toll_cents = 450;
+        let tolled = super::view(&chosen(), known(), 1, Some(Loaded::Here(&plan)), &WORDS);
+        let road = &tolled.alternates[0];
+        assert_eq!(road.fare.as_deref(), Some("$4.50"));
+        assert_eq!(road.summary, "No ferry · 1 drive · $4.50 toll");
+        assert!(
+            road.out[1].text.ends_with(" · $4.50 toll"),
+            "{}",
+            road.out[1].text
+        );
+        assert!(road.cheapest);
+        // Dearer than the boats: not.
+        plan.alternates[0].fare_cents = Some(1_000_000);
+        let dearer = super::view(&chosen(), known(), 1, Some(Loaded::Here(&plan)), &WORDS);
+        assert!(!dearer.alternates[0].cheapest);
     }
 
     #[test]

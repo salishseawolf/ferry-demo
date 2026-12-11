@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use ferry_model::api::{
-    Mode, Party, Plan, PlanOption, PlanStay, PlanStop, SEATAC, ScheduleDay, is_place,
+    Mode, Party, Plan, PlanDrive, PlanOption, PlanStay, PlanStop, PlanTrip, SEATAC, ScheduleDay,
+    is_place,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -192,6 +193,10 @@ pub struct Asked {
     pub to: u32,
     pub date: String,
     pub ready_ms: i64,
+    /// `ready_ms` was asked for (`after`), not today's now or the day's
+    /// start: so other ways that set out a little earlier are worth
+    /// offering.
+    pub after_asked: bool,
     /// When to be at `to` by, the way there.
     pub arrive_by_ms: Option<i64>,
     pub mode: Mode,
@@ -213,6 +218,7 @@ impl Asked {
             .map(|s| format!("{}:{}", s.terminal, s.stay_min))
             .collect();
         let by = (self.arrive_by_ms).map_or_else(String::new, |ms| format!("&arrive_by={ms}"));
+        let by = if self.after_asked { by + "&after" } else { by };
         format!(
             "plan?from={}&via={}&to={}&after={}{by}&mode={:?}&vehicle={:?}&senior={}&a={}&s={}&y={}{stay}",
             self.from,
@@ -385,6 +391,7 @@ pub fn parse(params: &HashMap<String, String>, now_ms: i64) -> Result<Asked, Str
         to,
         date,
         ready_ms,
+        after_asked: params.contains_key("after"),
         arrive_by_ms,
         mode,
         party,
@@ -512,18 +519,109 @@ pub fn answer(state: &AppState, asked: &Asked, now_ms: i64) -> Result<Plan, Refu
         party: asked.party.clone(),
         stops: asked.stops.clone(),
         stay: asked.stay,
-        alternates: alternates(&inputs, &query, asked, &options),
+        alternates: {
+            let road = by_road(asked, &options, now_ms);
+            (alternates(&inputs, &query, asked, &options, now_ms, road.as_ref()).into_iter())
+                .chain(road)
+                .collect()
+        },
         options,
     })
 }
 
+/// A way's length, fare (an unknown one, no saving) and time at the
+/// wheel: driving all the way outdoes a way it's no worse than on all
+/// three (it can set out whenever the way does), as Anacortes to Seattle
+/// by Southworth.
+type RoadKey = (i64, u32, i64);
+
+/// Driving all the way's `RoadKey`.
+fn road_key(road: &PlanOption) -> RoadKey {
+    let t = &road.there[0];
+    let drive_ms = t.start_drive.as_ref().map_or(0, |d| d.ms);
+    (
+        t.arrives_ms - (t.arrive_by_ms - drive_ms),
+        road.fare_cents.unwrap_or(0),
+        drive_ms,
+    )
+}
+
+/// A way's `RoadKey`.
+fn way_key(t: &plan::Trip) -> RoadKey {
+    let fare = t.fare_cents.unwrap_or(u32::MAX);
+    (t.arrives_ms() - t.sets_out_ms(), fare, t.drive_ms())
+}
+
+fn outdoes(road: RoadKey, way: RoadKey) -> bool {
+    road.0 <= way.0 && road.1 <= way.1 && road.2 <= way.2
+}
+
+/// Driving all the way, for a one-way trip without stops whose ends are
+/// within a drive: arriving by the time asked; or setting out at the
+/// time asked (or now), else as the first of `options` does, to compare.
+fn by_road(asked: &Asked, options: &[PlanOption], now_ms: i64) -> Option<PlanOption> {
+    if !asked.stops.is_empty() || asked.stay.is_some() {
+        return None;
+    }
+    let drives = Drives::built_in();
+    let drive_at = |start_ms| drives.all_the_way(asked.from, asked.to, start_ms);
+    let (sets_out_ms, drive) = match asked.arrive_by_ms {
+        // Padded for when it sets out, from a first guess at that.
+        Some(by) => {
+            let guess = drive_at(by)?;
+            let drive = drive_at(by - guess.ms)?;
+            (by - drive.ms, drive)
+        }
+        None => {
+            let first = options.first().and_then(|o| o.there.first());
+            let at = match first {
+                Some(t) if !asked.after_asked && calendar::trip_date(now_ms) != asked.date => {
+                    t.arrive_by_ms - t.start_drive.as_ref().map_or(0, |d| d.ms)
+                }
+                _ => asked.ready_ms,
+            };
+            (at, drive_at(at)?)
+        }
+    };
+    let arrives_ms = sets_out_ms + drive.ms;
+    Some(PlanOption {
+        there: vec![PlanTrip {
+            arrive_by_ms: arrives_ms,
+            departs_ms: sets_out_ms,
+            arrives_ms,
+            start_drive: Some(PlanDrive {
+                from: asked.from,
+                to: asked.to,
+                ms: drive.ms,
+                rush: drive.rush,
+                toll_cents: drive.toll_cents,
+            }),
+            end_drive: None,
+            wait_ms: 0,
+            miss_chance: None,
+            fare_cents: (drive.toll_cents > 0).then_some(drive.toll_cents),
+            legs: Vec::new(),
+            connections: Vec::new(),
+        }],
+        stop_stays_ms: Vec::new(),
+        back: None,
+        stay_ms: None,
+        miss_chance: None,
+        // Its toll, if any: no ferry fare.
+        fare_cents: (drive.toll_cents > 0).then_some(drive.toll_cents),
+    })
+}
+
 /// Other ways than `options` (`plan::alternates`), for a one-way trip
-/// without stops.
+/// without stops; setting out early too, at `now_ms` on, where the time
+/// to set out was asked; none that driving all the way (`road`) outdoes.
 fn alternates(
     inputs: &Inputs,
     query: &Query,
     asked: &Asked,
     options: &[PlanOption],
+    now_ms: i64,
+    road: Option<&PlanOption>,
 ) -> Vec<PlanOption> {
     if !asked.stops.is_empty() || asked.stay.is_some() {
         return Vec::new();
@@ -532,7 +630,19 @@ fn alternates(
         .flat_map(|o| &o.there)
         .map(|t| t.legs.iter().map(|l| (l.from, l.to)).collect())
         .collect();
-    (plan::alternates(inputs, query, &taken, asked.arrive_by_ms).into_iter())
+    let early_from_ms = (asked.after_asked && asked.arrive_by_ms.is_none())
+        .then(|| (asked.ready_ms - plan::ALTERNATE_SLACK_MS).max(now_ms));
+    let road = road.map(road_key);
+    let worth = |t: &plan::Trip| road.is_none_or(|r| !outdoes(r, way_key(t)));
+    let found = plan::alternates(
+        inputs,
+        query,
+        &taken,
+        asked.arrive_by_ms,
+        early_from_ms,
+        &worth,
+    );
+    (found.into_iter())
         .map(|t| PlanOption {
             miss_chance: t.miss_chance,
             fare_cents: t.fare_cents,
@@ -593,6 +703,102 @@ mod tests {
         assert!(ask(&[("from", "4"), ("to", "1000"), ("stay_min", "721")]).is_err());
         // Straight back from a terminal too.
         assert!(ask(&[("from", "4"), ("to", "5"), ("stay_min", "0")]).is_ok());
+    }
+
+    #[test]
+    fn drops_ways_driving_all_the_way_outdoes() {
+        // Driving 160 minutes, with a $4.50 toll.
+        let m = 60_000;
+        let road = PlanOption {
+            there: vec![PlanTrip {
+                arrive_by_ms: 760 * m,
+                departs_ms: 600 * m,
+                arrives_ms: 760 * m,
+                start_drive: Some(PlanDrive {
+                    from: 1,
+                    to: 2,
+                    ms: 160 * m,
+                    rush: false,
+                    toll_cents: 450,
+                }),
+                end_drive: None,
+                wait_ms: 0,
+                miss_chance: None,
+                fare_cents: Some(450),
+                legs: Vec::new(),
+                connections: Vec::new(),
+            }],
+            stop_stays_ms: Vec::new(),
+            back: None,
+            stay_ms: None,
+            miss_chance: None,
+            fare_cents: Some(450),
+        };
+        let r = road_key(&road);
+        assert_eq!(r, (160 * m, 450, 160 * m));
+        // A ferry way taking longer, for more, driving longer: outdone.
+        assert!(outdoes(r, (400 * m, 2000, 300 * m)));
+        // Driving less, or quicker: not.
+        assert!(!outdoes(r, (400 * m, 2000, 90 * m)));
+        assert!(!outdoes(r, (150 * m, 2000, 300 * m)));
+        // An unknown fare is no saving; a smaller one is.
+        assert!(outdoes(r, (400 * m, u32::MAX, 300 * m)));
+        assert!(!outdoes(r, (400 * m, 400, 300 * m)));
+    }
+
+    #[test]
+    fn drives_all_the_way_where_it_can() {
+        let ask = |pairs: &[(&'static str, &'static str)]| parse(&params(pairs), noon()).unwrap();
+        let way = |asked: &Asked| {
+            let o = by_road(asked, &[], noon())?;
+            let t = o.there[0].clone();
+            let d = t.start_drive.clone().unwrap();
+            assert!(t.legs.is_empty());
+            assert_eq!(
+                (d.from, d.to, t.departs_ms + d.ms),
+                (asked.from, asked.to, t.arrives_ms)
+            );
+            // No ferry fare: only a toll, if there is one.
+            assert_eq!(o.fare_cents, (d.toll_cents > 0).then_some(d.toll_cents));
+            Some((t.departs_ms, t.arrives_ms, d.toll_cents))
+        };
+        // Bremerton to SeaTac, 80 minutes free-flow: setting out at the
+        // time asked, or arriving by it, padded for the day (a Saturday,
+        // busy).
+        let after = ask(&[
+            ("from", "4"),
+            ("to", "1000"),
+            ("date", "2026-12-12"),
+            ("after", "10:00"),
+        ]);
+        let (sets_out, arrives, toll) = way(&after).unwrap();
+        assert_eq!(sets_out, after.ready_ms);
+        assert!(
+            arrives - sets_out >= 80 * 60_000,
+            "{}",
+            (arrives - sets_out) / 60_000
+        );
+        // Over the Narrows eastbound: tolled. Back from SeaTac, westbound,
+        // not.
+        assert_eq!(toll, crate::drives::NARROWS_TOLL_CENTS);
+        let back = ask(&[("from", "1000"), ("to", "4"), ("after", "10:00")]);
+        assert_eq!(way(&back).unwrap().2, 0);
+        let by = ask(&[
+            ("from", "4"),
+            ("to", "1000"),
+            ("date", "2026-12-12"),
+            ("arrive_by", "14:00"),
+        ]);
+        assert_eq!(way(&by).unwrap().1, by.arrive_by_ms.unwrap());
+        // Bremerton to Seattle, by road all the way round (tolled).
+        assert!(way(&ask(&[("from", "4"), ("to", "7")])).is_some());
+        // Not for a round trip, nor where the ends are too far apart.
+        assert_eq!(
+            way(&ask(&[("from", "4"), ("to", "1000"), ("stay_min", "60")])),
+            None
+        );
+        // From Friday Harbor, an island: no road off it.
+        assert_eq!(way(&ask(&[("from", "10"), ("to", "7")])), None);
     }
 
     #[test]

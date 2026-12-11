@@ -35,6 +35,15 @@
         --tint: #f2f6f6;
         --mark: #b0146a;
         --mark-tint: #fbeaf2;
+        /* After the time asked: a way's arrival, and its badge. */
+        --late: #a8320a;
+        --late-tint: #fbe7dc;
+        /* Before the time asked: a way's setting out, and its badge. */
+        --early: #1d5a8c;
+        --early-tint: #e2edf6;
+        /* Costing less: a way's fare, its badge and its card. */
+        --cheapest: #1f6d4a;
+        --cheapest-tint: #dff1e7;
         --shadow: 3px 3px 0 rgba(19, 34, 43, 0.2);
         --sans: "Overpass", system-ui, sans-serif;
         --mono: "Overpass Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
@@ -248,6 +257,9 @@
       @keyframes flap-fold { to { transform: rotateX(-90deg); } }
       @keyframes flap-drop { from { transform: rotateX(90deg); } to { transform: rotateX(0deg); } }
       #finder-list .plan-form input[type="checkbox"] { align-self: flex-start; width: 18px; height: 18px; accent-color: var(--mark); }
+      /* A checkbox on a row of its own, the box before its words. */
+      #finder-list .plan-form label.check-row { grid-column: 1 / -1; flex-direction: row-reverse; justify-content: flex-end; align-items: center; gap: 8px; }
+      #finder-list .plan-form label.check-row input[type="checkbox"] { align-self: center; margin: 0; }
       #finder-list .plan-form :is(input, select):focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
       #finder-list .plan-route { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
       #finder-list .plan-route :is(label, .place) { display: flex; flex-direction: column; gap: 3px; min-width: 0; font: 600 10.5px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
@@ -316,17 +328,48 @@
       #finder-list .plan-option .when { font: 600 13px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
       #finder-list .plan-option .when .arrives { font-size: 17px; font-weight: 700; color: var(--ink); }
       #finder-list .plan-option.chosen .when .arrives { color: var(--mark); }
+      /* Leaving early: a cool tinted chip with an ink shadow, calmer than
+         the late one's warning tape (it's a cost, not a risk). */
+      #finder-list .plan-option.early .when .sets-out {
+        color: var(--early); font-weight: 700; padding: 2px 5px; border-radius: 2px;
+        background: var(--early-tint); box-shadow: 1.5px 1.5px 0 var(--ink);
+      }
+      /* Warning tape: tinted, hazard-striped along the bottom, with an
+         ink shadow, so it reads as trouble beside the cheapest chip. */
+      #finder-list .plan-option.late .when .arrives {
+        color: var(--late); padding: 2px 5px 5px; border-radius: 2px;
+        background:
+          linear-gradient(var(--late-tint), var(--late-tint)) top / 100% calc(100% - 4px) no-repeat,
+          repeating-linear-gradient(-45deg, var(--ink) 0 3px, var(--late) 3px 6px);
+        box-shadow: 1.5px 1.5px 0 var(--ink);
+      }
       #finder-list .plan-option .tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 6px; }
       #finder-list .plan-option .cost { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; margin-left: auto; }
       #finder-list .plan-option .duration { font: 600 11px/1 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
       #finder-list .plan-option .fare { font: 600 12.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
       #finder-list .plan-option .fare.unknown { color: var(--muted); }
+      /* Set off as the panels are: tinted, with a hard offset shadow. */
+      #finder-list .plan-option.cheapest .fare { position: relative; color: var(--cheapest); font-weight: 700; padding: 3px 5px 2px; border-radius: 2px; background: var(--cheapest-tint); box-shadow: 1.5px 1.5px 0 var(--cheapest); }
+      /* Little fireworks bursting round the price, drawn on a canvas
+         (web/fireworks.rs): behind the price, its chip and shadow too, but
+         in front of the card, the cost being a stacking context of its own
+         (isolation) and the canvas beneath all its content in it. */
+      #finder-list .plan-option.cheapest .cost { isolation: isolate; }
+      #finder-list .plan-option.cheapest .fare canvas.fireworks {
+        position: absolute; left: 50%; top: 50%; width: 200px; height: 140px; margin: -70px 0 0 -100px;
+        z-index: -1; pointer-events: none;
+      }
       #finder-list .plan-option .badge { padding: 3px 5px 2px; border-radius: 2px; font: 700 9.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; }
-      #finder-list .plan-option .badge.cheaper { background: #dff1e7; color: #1f6d4a; }
+      #finder-list .plan-option .badge.cheapest { background: var(--cheapest-tint); color: var(--cheapest); }
+      /* The cheapest by ferry, where driving is cheapest of all: outlined,
+         second to it. */
+      #finder-list .plan-option .badge.cheapest-ferry { color: var(--cheapest); box-shadow: inset 0 0 0 1px var(--cheapest); }
       #finder-list .plan-option .badge.risky { background: var(--mark-tint); color: var(--mark); }
+      #finder-list .plan-option .badge.early { color: var(--early); box-shadow: inset 0 0 0 1px var(--early); }
+      #finder-list .plan-option .badge.late { color: var(--late); box-shadow: inset 0 0 0 1px var(--late); }
       #finder-list .plan-option .badge.best { background: var(--tint); color: var(--ink); box-shadow: inset 0 0 0 1px var(--rule); }
-      #finder-list .plan-option.cheaper { border-color: #1f6d4a; background: #f3faf6; }
-      #finder-list .plan-option.cheaper.chosen { border-color: var(--mark); }
+      #finder-list .plan-option.cheapest { border-color: var(--cheapest); background: #f3faf6; }
+      #finder-list .plan-option.cheapest.chosen { border-color: var(--mark); }
       /* A round trip's three times: the destination's foremost (tier 1),
          then being at the first terminal (2), then home again (3). */
       #finder-list .plan-option .when:has(.mark) { display: flex; align-items: flex-end; gap: 6px; }
@@ -676,6 +719,8 @@
       }
       @media (prefers-reduced-motion: reduce) {
         #finder-list .more, #finder-drop, #finder.open #finder-drop, .switch input, .switch input::after { transition: none; }
+        /* No fireworks: the price's green chip is enough. */
+        #finder-list .plan-option.cheapest .fare canvas.fireworks { display: none; }
       }
     </style>
   </head>

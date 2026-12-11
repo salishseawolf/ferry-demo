@@ -79,7 +79,14 @@ Fauntleroy at 19 minutes to Bainbridge Island to Point Defiance at 88.
   Washington extract (about 370 MB, kept out of git), runs the official
   OSRM image in podman over it, and writes the free-flow minutes between
   every pair of terminals, both ways, to `crates/server/data/drives.json`.
-  Only pairs within 90 minutes are kept. The file carries the extract's
+  Only pairs within 300 minutes are kept (90 until 2026-12-11), so every
+  pair joined by road. It also lists the drives that cross the Tacoma
+  Narrows Bridge eastbound (`narrows_east`, from each route's line through
+  the bridge), which pay its toll: $5.50 for a car without a pass, at the
+  booth (`drives::NARROWS_TOLL_CENTS`, since 2026-12-11; WSTC's rate since
+  October 2022, $4.50 with a Good To Go! pass, $6.50 by mail), added to
+  the trip's fare and named on the
+  drive's step. The file carries the extract's
   date and "© OpenStreetMap contributors" (ODbL), and is committed, so
   neither the server nor the offline harness makes any outbound call for
   it. Rebuilt by hand when terminals or roads change.
@@ -225,7 +232,8 @@ Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
 - **Query:** `from`, `to` (WSF ids), `date` (a trip day, today's by
   default), `after` (`09:30` Pacific on that day; now for today, else the
   day's start), `arrive_by` (when to be at `to`, as `back_by` is given:
-  every way there lands by then, and the last few to leave are offered;
+  every way there lands by then, and the last few to leave are offered,
+  last first;
   a round trip's `back_by` comes after it), `mode=car`, the party as for `/fares`, and for a round trip
   `stay_min` (up to 3 days) or `back_by` (`18:00` on the day, or
   `2026-12-26T18:00`, up to 3 days on). `after` is when the car can be
@@ -321,7 +329,10 @@ switch with fields, and stops on the way:
   choices so far, or once planned to the plan with its way to go chosen,
   and puts it in the address bar too (for where the clipboard isn't
   allowed): `#trip?` and `/plan`'s query (`TripForm::query`), with
-  `&plan=1&way=N` for a plan. A page opened with one plans it again,
+  `&plan=1` for a plan, and `&way=N` once a way is chosen by hand
+  (since 2026-12-11; without it, the way chosen at first is chosen
+  again, so a link reopened after a change, such as unchecking Prefer
+  ferries, picks afresh). A page opened with one plans it again,
   naming the trip once the terminals load; a day gone by then gets the
   server's "Trips are planned from today" instead.
 - **Plan button:** nothing is planned until it's pressed (it's greyed out
@@ -337,8 +348,14 @@ switch with fields, and stops on the way:
   when it arrives at the destination; a round trip's three times left to
   right, labeled "In line" (or "Leave" from SeaTac), "Arrive" and "Back",
   the arrival largest, then the first, then the return; the duration
-  (setting out to arriving) over the fare; a row of badges ("Cheaper" on another way that costs less than any listed
-  first, which is also tinted; "Tight connection" where a miss is
+  (setting out to arriving) over the fare, and under it "Cheapest" on
+  the way that costs least of all those shown, cards and other ways
+  (since 2026-12-11, was "Cheaper" against the cards; ties share it, none
+  where all cost the same, an unknown fare never least; by road its toll
+  or nothing), the card tinted and the fare in a green chip with
+  fireworks round it; where driving takes it, "Cheapest ferry" (outlined)
+  on the ferry way that costs least; a row of badges
+  ("Tight connection" where a miss is
   likely; and among all the ways shown, "Quickest", "Fewest ferries",
   "Less driving", "Less waiting" and "Surest connection", each to the
   best where not all are alike, times beating another by 10 minutes and
@@ -356,9 +373,44 @@ switch with fields, and stops on the way:
   from the start terminal to another or from the last landing to the end
   (Bremerton to Seattle: by Bainbridge, or by Southworth and Fauntleroy).
   Each is the first to arrive by its ferries (with an arrive-by, the last
-  to leave), within 90 minutes of the best way of all, headed "By
-  Bainbridge Island". Choosing one lights it on the map, and a shared
-  link keeps it (its index follows the cards').
+  to set out), within 90 minutes of the best way of all (setting out
+  being when to be in line, or to leave for a first drive), and none
+  another way outdoes (setting out as late, arriving as soon, for no
+  more, by no more ferries, with no more driving: so not Bremerton to SeaTac by Point
+  Defiance, Vashon and Southworth, nor by Bainbridge for the same fare
+  when the Bremerton boat gets there sooner). With an
+  arrive-by, the nearest late too: by each set of ferries (the cards'
+  too, a later boat) the first to arrive after the time, at most 90
+  minutes late, and only if it sets out at least 10 minutes later than
+  any way on time (else it's no help); the nearest
+  one after those on time, or with none on time, up to 3 under "Other
+  ways, arriving late". Each has a Late badge (its title says by how
+  much), its arrival in warning tape. Inversely, with `after` asked (not
+  today's now or the day's start) and no arrive-by, those that set out
+  early: by each set of ferries (the cards' too) the last to set out
+  before the time, at most 90 minutes before (and not before now), and
+  only if it arrives at least 10 minutes sooner than any way on time, likewise one
+  after those on time or up to 3 under "Other ways, leaving early", each
+  with a Leave early badge and its setting out in a blue chip. Each is headed "By
+  Bainbridge Island". Last, **By road** (2026-12-11), where the drive
+  table joins the two ends (within 300 minutes free-flow, so not from the
+  islands): driving all the way, padded for traffic but
+  with no boat to get off, arriving by the arrive-by time, or setting
+  out at the time asked (or now; else as the first card does, to
+  compare). In `/plan` it's a trip with no legs, its `start_drive` end
+  to end; its card says "No ferry" for the fare, or its toll, and it
+  may be the cheapest (see the cards' badges). Other ways it outdoes aren't offered: taking no longer
+  (it can set out whenever they do), for no more, and with no more time
+  at the wheel (Anacortes to Seattle by Southworth). A **Prefer ferries
+  over driving** checkbox (on by default; the app's alone, kept in a
+  shared link as `ferries_first=false`, not asked of the server) lists
+  the ways as the server gives them; unchecked, driving all the way moves
+  to the front of the cards ("By road"), so chosen at first, where it does
+  best of the ways on time, not those leaving early or arriving late
+  (arriving soonest, or by an arrive-by, setting out last;
+  `trip::arranged`, read by the cards and the map alike). Choosing one lights it
+  on the map, and a shared link keeps it (its index follows the
+  cards').
 - **Ways to go** as cards: times (with the day where it's not the one
   asked), ferries, time between boats, fare for the party, the chance of a
   missed connection in words (marked where it matters), then "Be at X by",
@@ -385,7 +437,7 @@ is planned as for terminals. Swap flips the airport to the other end.
 - **Place:** SeaTac is `ferry_model::api::SEATAC` (1000, clear of WSF's
   terminal ids), a trip's `from` or `to` (`/plan?to=1000`), never both
   nor a stop. The drive table
-  (phase 2) has the drives between it and each terminal within 90 minutes
+  (phase 2) has the drives between it and each terminal within 300 minutes
   (to its departures drive), padded as other drives are.
 - **Search:** the last boat may land at any terminal with a drive to the
   airport, then that drive; arrival (and `arrive_by`) is at the airport.

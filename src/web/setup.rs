@@ -187,6 +187,7 @@ pub(super) async fn run() -> Result<(), String> {
         trip_chosen: 0,
         plans: Fetches::new(PLANS_KEEP_MS),
         trip_flown: None,
+        trip_way_kept: false,
         planning: false,
         planned: None,
         advice_check: Fetches::new(SCHEDULES_KEEP_MS),

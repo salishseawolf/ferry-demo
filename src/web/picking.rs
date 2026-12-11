@@ -114,6 +114,8 @@ impl App {
         let Some(plan) = self.trip_plan() else {
             return lit;
         };
+        // Its ways as listed (driving first, maybe).
+        let plan = &*crate::trip::arranged(plan, form);
         for (a, b) in crate::trip::lit_pairs(plan, self.trip_chosen) {
             lit.terminals.extend([a, b]);
             for r in legs_between(&self.legs, a, b) {

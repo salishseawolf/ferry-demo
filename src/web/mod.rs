@@ -9,6 +9,7 @@ mod debug;
 mod dom;
 mod ferries;
 mod fetches;
+mod fireworks;
 mod fit;
 mod gestures;
 mod hex;
@@ -301,6 +302,9 @@ struct App {
     /// The plan (by address) the map last flew to the way to go of: one
     /// arriving for other choices is flown to once.
     trip_flown: Option<String>,
+    /// Whether a way to go was chosen, by hand or by a shared link (which
+    /// then keeps it), rather than the first, as at first.
+    trip_way_kept: bool,
     /// How arrival advice has held (the debug panel).
     advice_check: Fetches<AdviceCheck>,
     /// The fleet's last report, and a line on how current it is.
@@ -423,6 +427,9 @@ impl App {
             self.redraw = true;
         }
         self.glide_on(time_ms);
+        if self.planning {
+            fireworks::draw(time_ms);
+        }
         let paused = page_hidden() || start < self.resume_at_ms;
         if self.layers & LAYER_FERRIES != 0 && !paused {
             self.network_feed.poll(time_ms);
@@ -1078,6 +1085,7 @@ impl App {
             }
             self.trip_chosen = 0;
             self.trip_flown = None;
+            self.trip_way_kept = false;
             self.redraw = true;
             self.note_trip_link();
             self.show_selection_info();
@@ -1086,10 +1094,16 @@ impl App {
         }
     }
 
-    /// The trip's choices changed: its title and details anew.
+    /// The trip's choices changed: its title and details anew, and the
+    /// first way to go chosen (still planned, ferries first changed, the
+    /// ways may be listed anew: `trip::arranged`).
     fn trip_changed(&mut self) {
+        self.trip_way_kept = false;
         self.trip_chosen = 0;
         self.redraw = true;
+        if self.is_planned() {
+            self.note_trip_link();
+        }
         self.show_trip();
         self.show_selection_info();
     }
@@ -1098,6 +1112,7 @@ impl App {
     /// to.
     fn choose_trip(&mut self, i: usize) {
         self.trip_chosen = i;
+        self.trip_way_kept = true;
         self.redraw = true;
         if self.is_planned() {
             self.note_trip_link();

@@ -2286,6 +2286,15 @@ mod dom {
             }
             Return::BackBy(_) => time(&fields, "Back at the start by", "back_by", false),
         }
+        // Under the times, a row of its own: whether ferries come first.
+        let ferries = field("Prefer ferries over driving", "input", "ferries_first");
+        if let Some(row) = ferries.parent_element() {
+            row.set_class_name("check-row");
+        }
+        set(&ferries, &[("type", "checkbox")]);
+        if form.ferries_first {
+            set(&ferries, &[("checked", "")]);
+        }
         // Who's going, folded into a line unless it's other than a car with
         // its driver.
         let who = add(document, parent, "details", "plan-party", "");
@@ -2369,14 +2378,17 @@ mod dom {
             add(document, parent, "p", "plan-status", &plan.status);
         }
         // Way `i` (of the options, then the other ways) as a card: when
-        // it sets out and arrives (large), badges and the fare, and its
+        // it sets out and arrives (large), badges and the fare (the cheapest
+        // one's badge under it), and its
         // timeline; chosen, its steps too (index.html shows them only
         // then), a round trip's turn for home between.
         let card = |list: &Element, i: usize, option: &OptionView| {
             let mut class = String::from("plan-option");
             for (on, name) in [
                 (i == plan.chosen, " chosen"),
-                (option.cheaper, " cheaper"),
+                (option.cheapest, " cheapest"),
+                (option.late.is_some(), " late"),
+                (option.early.is_some(), " early"),
                 (option.home.is_some(), " round-trip"),
             ] {
                 if on {
@@ -2413,7 +2425,23 @@ mod dom {
             add(document, &cost, "span", "duration", &option.duration);
             match &option.fare {
                 Some(fare) => {
-                    add(document, &cost, "span", "fare", fare);
+                    let fare = add(document, &cost, "span", "fare", fare);
+                    // Cheapest: little fireworks bursting round it, on a
+                    // canvas behind it (web/fireworks.rs draws them).
+                    if option.cheapest {
+                        let canvas = add(document, &fare, "canvas", "fireworks", "");
+                        let _ = canvas.set_attribute("aria-hidden", "true");
+                        // Its badge, just under it.
+                        add(document, &cost, "span", "badge cheapest", "Cheapest");
+                    } else if option.cheapest_ferry {
+                        add(
+                            document,
+                            &cost,
+                            "span",
+                            "badge cheapest-ferry",
+                            "Cheapest ferry",
+                        );
+                    }
                 }
                 None => {
                     let fare = add(document, &cost, "span", "fare unknown", "—");
@@ -2421,10 +2449,18 @@ mod dom {
                 }
             }
             // Badges, a row of their own under the times.
-            if option.cheaper || option.risky || !option.badges.is_empty() {
+            let off_time = option.late.is_some() || option.early.is_some();
+            if off_time || option.risky || !option.badges.is_empty() {
                 let tags = add(document, &item, "div", "tags", "");
-                if option.cheaper {
-                    add(document, &tags, "span", "badge cheaper", "Cheaper");
+                if let Some(late) = &option.late {
+                    let badge = add(document, &tags, "span", "badge late", "Late");
+                    let _ = badge.set_attribute("title", late);
+                    let _ = badge.set_attribute("aria-label", late);
+                }
+                if let Some(early) = &option.early {
+                    let badge = add(document, &tags, "span", "badge early", "Leave early");
+                    let _ = badge.set_attribute("title", early);
+                    let _ = badge.set_attribute("aria-label", early);
                 }
                 for badge in &option.badges {
                     add(document, &tags, "span", "badge best", badge);
@@ -2489,7 +2525,15 @@ mod dom {
         }
         // Other ways, by other ferries.
         if !plan.alternates.is_empty() {
-            add(document, parent, "h3", "plan-other", "Other ways");
+            // Late or early, when none was on time (and so all are).
+            let heading = if plan.alternates.iter().all(|o| o.late.is_some()) {
+                "Other ways, arriving late"
+            } else if plan.alternates.iter().all(|o| o.early.is_some()) {
+                "Other ways, leaving early"
+            } else {
+                "Other ways"
+            };
+            add(document, parent, "h3", "plan-other", heading);
             let list = add(document, parent, "ol", "plan-options plan-alternates", "");
             for (i, option) in plan.alternates.iter().enumerate() {
                 card(&list, plan.options.len() + i, option);

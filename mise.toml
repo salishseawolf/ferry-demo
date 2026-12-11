@@ -19,9 +19,13 @@ WSDOT_API_KEY = "{{ get_env(name='WSDOT_API_KEY', default='op://K3s Service Clus
 description = "Start the Claude Code container for the project."
 # pasta's -T forwards the container's 127.0.0.1:8180 to the host's, so
 # Claude can reach the dev environment (`mise run dev`) as the browser does.
+# Bash is PID 1, to reap the processes podman and Chromium leave orphaned
+# (claude doesn't, and they fill pids.max); the command after claude keeps
+# bash from exec-ing it. Podman's --init can't run under this label.
 run = """
 podman run -it --rm \
   --hostname claude-code \
+  --entrypoint /bin/bash \
   --network pasta:-T,8180 \
   --device /dev/dri \
   --device /dev/fuse \
@@ -37,7 +41,8 @@ podman run -it --rm \
   -e TERM -e COLORTERM \
   --tz local \
   --group-add keep-groups \
-  ghcr.io/salishseawolf/claude-oci:web-gpu
+  ghcr.io/salishseawolf/claude-oci:web-gpu \
+  -c 'claude; exit $?'
 """"
 
 [tasks.dev]

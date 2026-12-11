@@ -201,7 +201,7 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
     }));
     check(`${size}: two ways shown, more folded`, folded.shown === Math.min(ways.length, 2) && (ways.length <= 2 || /^Show \d+ more$/.test(folded.more ?? "")), JSON.stringify(folded));
     const planned = await page.evaluate(() => location.hash);
-    check(`${size}: the address is the plan`, /^#trip\?from=9&to=22&date=[\d-]+&plan=1&way=0$/.test(planned), planned);
+    check(`${size}: the address is the plan`, /^#trip\?from=9&to=22&date=[\d-]+&plan=1$/.test(planned), planned);
     check(`${size}: ways to go tomorrow`, ways.length > 0 && ways[0].chosen && ways[0].ferries > 0, `${tomorrow}: ${ways.map((w) => w.when).join(", ")}`);
     if (ways.length > 1) {
       await page.evaluate(() => document.querySelectorAll("#finder-list .hit.selected .plan-option")[1].click());

@@ -5,6 +5,7 @@
 mod basemap;
 mod camera;
 mod finder;
+mod fireworks;
 #[cfg(target_arch = "wasm32")]
 mod flat;
 mod fleet;

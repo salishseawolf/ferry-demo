@@ -1,8 +1,9 @@
 """Asks a running OSRM (see build.sh) for the drive times between WSF
 terminals, and between them and PLACES (destinations that aren't
 terminals), by road alone (no ferries), and writes the pairs within
-MAX_MIN to crates/server/data/drives.json. Then the roads each of those
-drives takes: shared stretches merged into one line each (by
+MAX_MIN to crates/server/data/drives.json, with those that pay the
+Tacoma Narrows Bridge's toll (eastbound, into Tacoma). Then the roads each
+of those drives takes: shared stretches merged into one line each (by
 OpenStreetMap node), simplified to within SIMPLIFY_M, to
 data/osrm/drive-roads-exact.json (out of git), with the lines each pair
 takes; generalize.py makes the map's from them.
@@ -25,7 +26,10 @@ ROADS_OUT = "data/osrm/drive-roads-exact.json"
 # How far a simplified road may stray from OpenStreetMap's (m).
 SIMPLIFY_M = 20.0
 # Drives longer than this aren't offered.
-MAX_MIN = 90
+MAX_MIN = 300
+# The Tacoma Narrows bridges (lon, lat box): a drive through it heading
+# east pays the toll (westbound is free).
+NARROWS = ((-122.560, 47.262), (-122.543, 47.276))
 OUTSIDE = {19}
 # Places a trip may end at, by id (from 1000, clear of WSF's terminal ids,
 # as ferry_model::api::SEATAC), name, and where to drive to: SeaTac's
@@ -56,14 +60,17 @@ def main(osrm):
             both_places = a["TerminalID"] in place_ids and b["TerminalID"] in place_ids
             if i != j and not both_places and s is not None and s / 60 <= MAX_MIN:
                 pairs.append([a["TerminalID"], b["TerminalID"], round(s / 60, 1)])
+    eastbound = write_roads(osrm, terminals, {(min(a, b), max(a, b)) for a, b, _ in pairs})
     doc = {
         "about": "Free-flow drive minutes between WSF terminals by road alone, "
-        "from OSRM's car profile (tools/drives/build.sh)",
+        "from OSRM's car profile (tools/drives/build.sh), and those that cross the "
+        "Tacoma Narrows eastbound (tolled)",
         "attribution": "© OpenStreetMap contributors, ODbL",
         "extract": os.environ.get("EXTRACT_DATE", ""),
         "max_min": MAX_MIN,
         "places": {str(id): name for id, name, _, _ in PLACES},
         "minutes": pairs,
+        "narrows_east": sorted(eastbound),
     }
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w") as f:
@@ -73,16 +80,17 @@ def main(osrm):
     for a, b, m in pairs:
         if a < b:
             print(f"{names[a]:>18} – {names[b]:<18} {m:5.1f} min")
-    print(f"{len(pairs)} drives written to {OUT}")
-    write_roads(osrm, terminals, {(min(a, b), max(a, b)) for a, b, _ in pairs})
+    print(f"{len(pairs)} drives written to {OUT}, {len(eastbound)} crossing the Narrows eastbound")
 
 
 def write_roads(osrm, terminals, pairs):
     """The roads of each pair's drive (one way, from the lower id: the
-    other is near enough the same on a map), merged and simplified."""
+    other is near enough the same on a map), merged and simplified; and
+    the drives (each way) that cross the Narrows eastbound."""
     at = {t["TerminalID"]: (t["Longitude"], t["Latitude"]) for t in terminals}
     coords = {}  # OSM node: (lon, lat)
     edges = {}  # (node, node), lower first: the pairs over it
+    eastbound = []
     for a, b in sorted(pairs):
         (alon, alat), (blon, blat) = at[a], at[b]
         url = (
@@ -94,6 +102,12 @@ def write_roads(osrm, terminals, pairs):
         if route.get("code") != "Ok":
             sys.exit(f"OSRM, {a} to {b}: {route}")
         points = route["routes"][0]["geometry"]["coordinates"]
+        # Across the Narrows: east, a to b pays; west, b to a does (the
+        # way back takes the same bridge).
+        (w, s_), (e, n) = NARROWS
+        on = [x for x, y in points if w <= x <= e and s_ <= y <= n]
+        if len(on) >= 2 and abs(on[-1] - on[0]) > 0.004:
+            eastbound.append([a, b] if on[-1] > on[0] else [b, a])
         nodes = [n for leg in route["routes"][0]["legs"] for n in leg["annotation"]["nodes"]]
         # Legs repeat the node they meet at; the geometry has one point
         # per node.
@@ -128,6 +142,7 @@ def write_roads(osrm, terminals, pairs):
         f.write("\n")
     points = sum(len(r) for r in roads)
     print(f"{len(roads)} roads, {points} points, for {len(pairs)} pairs, to {ROADS_OUT}")
+    return eastbound
 
 
 def chains(edges):
