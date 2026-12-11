@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendar;
 use crate::http::{AppState, Doc};
+use crate::snapshot;
 
 /// A sailing counts as full with this many spaces left, or fewer.
 pub const FULL_SPACES: i32 = 3;
@@ -821,6 +822,7 @@ pub async fn publish(
         docs.insert(terminal, Doc::json(&advice));
     }
     state.set_advice(docs, now_ms + PUBLISH_EVERY_MS);
+    snapshot::keep(state, snapshot::LEADS, &snapshot::leads(&leads));
     state.set_advice_leads(leads);
     Ok(true)
 }

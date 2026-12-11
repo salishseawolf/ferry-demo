@@ -28,6 +28,7 @@ use crate::calendar::{pacific_date, trip_date, trip_date_after};
 use crate::db;
 use crate::http::AppState;
 use crate::published::{self, routes_path, schedule_path};
+use crate::snapshot;
 use crate::wsf::{self, DaySchedule, Wsf};
 
 /// How often to look for a new trip day or a changed schedule.
@@ -346,6 +347,7 @@ async fn load(
         tracing::debug!(today, "schedules unchanged");
     } else {
         tracing::info!(today, routes = schedules.len(), "schedules loaded");
+        snapshot::keep(state, snapshot::SCHEDULES, &schedules);
         state.set_schedules(schedules);
     }
     Ok(whole)
@@ -415,6 +417,8 @@ async fn look_ahead(pool: &PgPool, wsf: &Wsf, state: &AppState, now_ms: i64, thr
         tokio::time::sleep(LOOK_AHEAD_PAUSE).await;
     }
     tracing::info!(days = ahead.len(), "schedules ahead loaded");
+    // Kept whole, not as it goes: it's the largest snapshot.
+    snapshot::keep(state, snapshot::SCHEDULES_AHEAD, &ahead);
     state.set_schedules_ahead(ahead);
 }
 

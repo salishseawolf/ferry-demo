@@ -14,18 +14,26 @@ impl App {
     /// The trip's link, on the clipboard (`button` shows it's copied) and
     /// in the address bar, for where the clipboard isn't allowed.
     pub(super) fn share_trip(&mut self, button: &Element) {
+        if let Some(link) = self.note_trip_link() {
+            copy_to_clipboard(&link, button);
+        }
+    }
+
+    /// The trip's link (the choices, and once planned the plan and its way
+    /// to go) put in the address bar, the page as it is: done as a plan is
+    /// asked for or a way chosen, so the address is always the trip shown.
+    /// Says what it put there.
+    pub(super) fn note_trip_link(&self) -> Option<String> {
         let way = self.is_planned().then_some(self.trip_chosen);
         let fragment = self.trip_form.share(way);
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let href = window.location().href().unwrap_or_default();
+        let window = web_sys::window()?;
+        let href = window.location().href().ok()?;
         let page = href.split('#').next().unwrap_or_default();
         let link = format!("{page}#{fragment}");
         if let Ok(history) = window.history() {
             let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&link));
         }
-        copy_to_clipboard(&link, button);
+        Some(link)
     }
 
     /// The page opened with a shared trip's link (`#trip?…`): planning it,
@@ -46,6 +54,7 @@ impl App {
         if let Some(way) = way {
             self.trip_field("plan", "");
             self.trip_chosen = way;
+            self.note_trip_link();
             self.show_selection_info();
         }
     }

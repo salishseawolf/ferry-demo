@@ -660,8 +660,11 @@ impl App {
             self.plans
                 .retry_not_ready(&url, url.clone(), NOT_READY_RETRY_MS);
         }
-        // A trip's plan, newly here: fly to its way to go.
+        // A trip's plan, newly here: fly to its way to go, once the
+        // network's here to place it (a page opened with a shared link may
+        // have the plan first).
         if self.planning
+            && !self.legs.is_empty()
             && self.trip_plan().is_some()
             && let Some(url) = self.planned.clone()
             && self.trip_flown.as_ref() != Some(&url)
@@ -1076,6 +1079,7 @@ impl App {
             self.trip_chosen = 0;
             self.trip_flown = None;
             self.redraw = true;
+            self.note_trip_link();
             self.show_selection_info();
         } else if self.trip_form.set(name, value) {
             self.trip_changed();
@@ -1095,6 +1099,9 @@ impl App {
     fn choose_trip(&mut self, i: usize) {
         self.trip_chosen = i;
         self.redraw = true;
+        if self.is_planned() {
+            self.note_trip_link();
+        }
         self.show_selection_info();
         if let Some(target) = self.finder.entry().map(|e| e.target) {
             let lit = self.highlight_target(target);

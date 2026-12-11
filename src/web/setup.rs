@@ -27,7 +27,7 @@ use crate::view::STYLE_CARTOGRAPHIC;
 
 use super::bake::{self, Bake};
 use super::debug::Perf;
-use super::dom::{listen, listen_if_free, now_ms, page_hidden};
+use super::dom::{listen, listen_if_free, now_ms, page_hidden, prefers_reduced_motion};
 use super::fetches::{Fetches, FinderDocs};
 use super::hex::HexGrid;
 use super::labels::Labels;
@@ -49,6 +49,9 @@ const CROSSINGS_KEEP_MS: f64 = 5.0 * 60_000.0;
 const SCHEDULES_KEEP_MS: f64 = 10.0 * 60_000.0;
 /// Plans for today follow the arrival advice, which moves by the minute.
 const PLANS_KEEP_MS: f64 = 60_000.0;
+/// How long an AM/PM flap's flip plays (index.html's .flipping): each
+/// half's turn, and a moment to settle.
+const FLAP_FLIP_MS: i32 = 300;
 /// A boat's latest loads change as it leaves a dock: kept a minute.
 const VESSEL_LOADS_KEEP_MS: f64 = 60_000.0;
 
@@ -387,6 +390,17 @@ pub(super) async fn run() -> Result<(), String> {
         &app,
         |app, _: web_sys::Event| app.set_planning(!app.planning),
     );
+    // The trip's heading, while planning: its details back, as they were
+    // before the map was moved and folded them away.
+    listen(
+        &element("plan-head")?.into(),
+        "click",
+        &app,
+        |app, _: web_sys::Event| {
+            app.finder.set_open(true);
+            app.finder.set_sheet(Sheet::Half);
+        },
+    );
     let finder_input = element("finder-input")?;
     listen(&finder_input, "input", &app, |app, _: web_sys::Event| {
         app.search()
@@ -460,6 +474,8 @@ pub(super) async fn run() -> Result<(), String> {
         &app,
         |app, _: web_sys::Event| app.finder.rest(None, now_ms()),
     );
+    // The app again, for an AM/PM flap's change once its flip has played.
+    let flipped = app.clone();
     listen(
         &finder_list,
         "click",
@@ -495,6 +511,25 @@ pub(super) async fn run() -> Result<(), String> {
                 let action = button.get_attribute("data-plan-action").unwrap_or_default();
                 if action == "share" {
                     app.share_trip(&button);
+                } else if action.ends_with("_ampm") && !prefers_reduced_motion() {
+                    // The flap flips (index.html's .flipping), and the time
+                    // changes once it has: changing redraws the details.
+                    if button.class_list().contains("flipping") {
+                        return;
+                    }
+                    let _ = button.class_list().add_1("flipping");
+                    let app = flipped.clone();
+                    let after = Closure::once_into_js(move || {
+                        if let Ok(mut app) = app.try_borrow_mut() {
+                            app.trip_field(&action, "");
+                        }
+                    });
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            after.unchecked_ref(),
+                            FLAP_FLIP_MS,
+                        );
+                    }
                 } else {
                     app.trip_field(&action, "");
                 }
@@ -643,6 +678,12 @@ pub(super) async fn run() -> Result<(), String> {
                 };
                 let name = field.get_attribute("data-plan").unwrap_or_default();
                 app.trip_field(&name, &value);
+                // A typed time shown as read ("930" as "9:30"), or as it
+                // was if it isn't one.
+                if let Some(time) = name.strip_suffix("_text") {
+                    let shown = app.trip_form.time_text(time);
+                    let _ = js_sys::Reflect::set(&field, &"value".into(), &shown.into());
+                }
                 return;
             }
             let input = (e.target())

@@ -157,6 +157,11 @@
          planning): planning, a heading takes the search's place. */
       #finder .plan-head { display: none; font: 700 12.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; }
       #finder.planning .plan-head { display: flex; }
+      /* A button (it brings the trip's details back once the map's been
+         moved), drawn as the search field it stands in for. */
+      #finder .plan-head { width: 100%; color: var(--ink); text-align: left; cursor: pointer; }
+      #finder .plan-head:hover { background: var(--tint); }
+      #finder .plan-head:focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; }
       #finder.planning label.field { display: none; }
       .round[aria-pressed="true"], .round[aria-pressed="true"]:hover { color: var(--paper); background: var(--ink); }
       #finder .field:focus-within { border-color: var(--mark); box-shadow: 3px 3px 0 rgba(176, 20, 106, 0.3); }
@@ -216,7 +221,32 @@
       #finder-list .plan-form :is(input, select) { min-width: 0; padding: 4px 6px; border: 1px solid var(--rule); border-radius: 3px; background: var(--paper); font: 600 12px/1.2 var(--mono); letter-spacing: 0; text-transform: none; color: var(--ink); }
       #finder-list .plan-when { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr auto 1fr; gap: 0 8px; align-items: end; }
       #finder-list .plan-when label { justify-content: flex-end; height: 100%; }
-      #finder-list .plan-when .or { padding-bottom: 6px; font: italic 12px/1 var(--serif); color: var(--muted); }
+      #finder-list .plan-when .or { display: flex; flex-direction: column; align-items: center; gap: 3px; font: italic 12px/1 var(--serif); color: var(--muted); }
+      #finder-list .swap-times { width: 26px; height: 26px; padding: 0; border: 1px solid var(--rule); border-radius: 3px; background: var(--paper); cursor: pointer; font: 600 14px/1 var(--sans); color: var(--ink); }
+      #finder-list .swap-times:hover { background: var(--tint); }
+      #finder-list .swap-times:disabled { cursor: default; color: var(--rule); background: var(--paper); }
+      #finder-list .swap-times:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
+      /* A time: typed, and an AM/PM split-flap (src/finder.rs). The
+         flap's halves: the value now, top and bottom; the next one's top
+         behind, its bottom turned edge-on. Flipping (web/setup.rs) folds
+         the top down, then drops the next bottom into place. */
+      #finder-list .time-parts { display: flex; align-items: center; gap: 3px; }
+      #finder-list .time-parts .time-text { flex: 1 1 0; min-width: 0; font-variant-numeric: tabular-nums; }
+      #finder-list .flap { position: relative; flex: none; width: 38px; height: 26px; padding: 0; border: 0; background: none; cursor: pointer; perspective: 90px; font: 700 11px/1 var(--mono); letter-spacing: 0.06em; }
+      #finder-list .flap .half { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 3px; background: var(--ink); color: var(--paper); backface-visibility: hidden; transform-origin: 50% 50%; }
+      #finder-list .flap .top { clip-path: inset(0 0 50% 0); }
+      #finder-list .flap .bottom { clip-path: inset(50% 0 0 0); }
+      #finder-list .flap .next.top { z-index: 1; }
+      #finder-list .flap .now.bottom { z-index: 1; }
+      #finder-list .flap .now.top { z-index: 2; }
+      #finder-list .flap .next.bottom { z-index: 3; transform: rotateX(90deg); }
+      #finder-list .flap::after { content: ""; position: absolute; inset: calc(50% - 0.5px) 0 auto; height: 1px; background: #000; opacity: 0.55; z-index: 4; pointer-events: none; }
+      #finder-list .flap.flipping .now.top { animation: flap-fold 130ms ease-in forwards; }
+      #finder-list .flap.flipping .next.bottom { animation: flap-drop 130ms ease-out 130ms forwards; }
+      #finder-list .flap:disabled { cursor: default; opacity: 0.35; }
+      #finder-list .flap:focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; border-radius: 3px; }
+      @keyframes flap-fold { to { transform: rotateX(-90deg); } }
+      @keyframes flap-drop { from { transform: rotateX(90deg); } to { transform: rotateX(0deg); } }
       #finder-list .plan-form input[type="checkbox"] { align-self: flex-start; width: 18px; height: 18px; accent-color: var(--mark); }
       #finder-list .plan-form :is(input, select):focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
       #finder-list .plan-route { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
@@ -278,18 +308,60 @@
       #finder-list .plan-option:hover { background: var(--tint); }
       #finder-list .plan-option.chosen { border-color: var(--mark); box-shadow: inset 3px 0 0 var(--mark); }
       #finder-list .plan-option:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
-      #finder-list .plan-option .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; }
-      #finder-list .plan-option .when { font: 600 13px/1.3 var(--mono); }
-      #finder-list .plan-option .summary { color: var(--muted); font-size: 11.5px; }
-      #finder-list .plan-option .risk { margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+      /* A way's card (src/finder.rs): when it sets out and arrives (the
+         arrival large), badges and fare, and its timeline, ferries ink,
+         drives ochre (palette::ROAD), waits a hairline, a round trip's
+         stay the mark between there and back; chosen, its steps. */
+      #finder-list .plan-option .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
+      #finder-list .plan-option .when { font: 600 13px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+      #finder-list .plan-option .when .arrives { font-size: 17px; font-weight: 700; color: var(--ink); }
+      #finder-list .plan-option.chosen .when .arrives { color: var(--mark); }
+      #finder-list .plan-option .tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 6px; }
+      #finder-list .plan-option .cost { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; margin-left: auto; }
+      #finder-list .plan-option .duration { font: 600 11px/1 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+      #finder-list .plan-option .fare { font: 600 12.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
+      #finder-list .plan-option .fare.unknown { color: var(--muted); }
+      #finder-list .plan-option .badge { padding: 3px 5px 2px; border-radius: 2px; font: 700 9.5px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; }
+      #finder-list .plan-option .badge.cheaper { background: #dff1e7; color: #1f6d4a; }
+      #finder-list .plan-option .badge.risky { background: var(--mark-tint); color: var(--mark); }
+      #finder-list .plan-option .badge.best { background: var(--tint); color: var(--ink); box-shadow: inset 0 0 0 1px var(--rule); }
+      #finder-list .plan-option.cheaper { border-color: #1f6d4a; background: #f3faf6; }
+      #finder-list .plan-option.cheaper.chosen { border-color: var(--mark); }
+      /* A round trip's three times: the destination's foremost (tier 1),
+         then being at the first terminal (2), then home again (3). */
+      #finder-list .plan-option .when:has(.mark) { display: flex; align-items: flex-end; gap: 6px; }
+      #finder-list .plan-option .mark { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+      #finder-list .plan-option .mark .label { font: 600 9px/1.1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+      #finder-list .plan-option .mark .time { white-space: nowrap; }
+      #finder-list .plan-option .tier-1 .time { font-size: 18px; font-weight: 700; color: var(--ink); }
+      #finder-list .plan-option.chosen .tier-1 .time { color: var(--mark); }
+      #finder-list .plan-option .tier-2 .time { font-size: 14px; font-weight: 600; color: var(--ink); }
+      #finder-list .plan-option .tier-3 .time { font-size: 12px; font-weight: 600; color: var(--muted); }
+      #finder-list .plan-option .when:has(.mark) .arrow { padding-bottom: 2px; }
+      /* The timeline's slices, each with its icon inside (a boat, a car, a
+         clock for waiting) where it fits: drawn as a mask in the slice's
+         ink, hidden by a container query on a slice too narrow. */
+      #finder-list .plan-option .timeline { display: flex; align-items: stretch; gap: 2px; height: 15px; margin: 8px 0 2px; }
+      #finder-list .plan-option.chosen .timeline { height: 17px; }
+      #finder-list .plan-option .seg { position: relative; flex: 1 1 0; min-width: 3px; border-radius: 2px; container-type: inline-size; color: var(--paper); }
+      #finder-list .plan-option .seg:not(.stay)::before { content: ""; position: absolute; inset: 0; margin: auto; width: 11px; height: 11px; background: currentColor; -webkit-mask: var(--icon) center / contain no-repeat; mask: var(--icon) center / contain no-repeat; }
+      @container (max-width: 14px) { #finder-list .plan-option .seg::before { display: none; } }
+      #finder-list .plan-option .seg.ferry { background: var(--ink); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 14h20l-3.2 5H5.2z M6 12.5V8h9l3 4.5z M10 7V4.5h3V7z'/%3E%3C/svg%3E"); }
+      #finder-list .plan-option .seg.drive { background: #b37333; --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6.2 6.2A2 2 0 0 1 8.1 5h7.8a2 2 0 0 1 1.9 1.2L19.5 11H20a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-1v1.5a1.5 1.5 0 0 1-3 0V17H8v1.5a1.5 1.5 0 0 1-3 0V17H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h.5z M7 11h10l-1.2-3.5H8.2z' fill-rule='evenodd'/%3E%3C/svg%3E"); }
+      #finder-list .plan-option .seg.wait { background: var(--tint); box-shadow: inset 0 0 0 1px var(--rule); color: var(--muted); --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2.5a9.5 9.5 0 1 1 0 19a9.5 9.5 0 0 1 0-19z M12 5a7 7 0 1 0 0 14a7 7 0 0 0 0-14z M11 7h2v4.6l3.2 1.9-1 1.7L11 12.7z' fill-rule='evenodd'/%3E%3C/svg%3E"); }
+      #finder-list .plan-option .seg.stay { flex: 0 0 14px; margin: -3px 3px; border-inline: 2px solid var(--mark); border-radius: 0; background: var(--mark-tint); }
+      #finder-list .plan-option .risk { margin-top: 6px; font-size: 11.5px; }
       #finder-list .plan-option .risk.risky { color: var(--mark); font-weight: 600; }
-      #finder-list .plan-option .steps { list-style: none; margin: 6px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--rule); }
+      #finder-list .plan-option .plan-steps { display: none; }
+      #finder-list .plan-option.chosen .plan-steps { display: block; }
+      #finder-list .plan-option .steps { list-style: none; margin: 8px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--rule); }
       #finder-list .plan-option .steps li { margin: 3px 0; font-size: 12px; line-height: 1.35; }
       #finder-list .plan-option .steps .start { font-weight: 600; }
       #finder-list .plan-option .steps .change { color: var(--muted); }
-      #finder-list .plan-option .steps .drive { font-style: italic; }
+      #finder-list .plan-option .steps .drive { color: #8a5622; }
+      #finder-list .plan-option .steps .arrive { font-weight: 700; color: var(--mark); }
       #finder-list .plan-option .steps .detail { font-size: 11px; color: var(--muted); }
-      #finder-list .plan-option .stay { margin: 6px 0 0; font: 600 10.5px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+      #finder-list .plan-option .turn { margin: 10px -8px 2px; padding: 6px 8px; border-block: 1.5px solid var(--mark); background: var(--mark-tint); font: 700 10.5px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--mark); }
       #finder-page-more:hover, .older-link:hover { border-color: var(--ink); }
       .handle { display: none; }
       #finder-list {
@@ -628,7 +700,7 @@
           <input id="finder-input" type="search" placeholder="Ferry, terminal or route" autocomplete="off" spellcheck="false"
             role="combobox" aria-label="Find a ferry, terminal or route" aria-controls="finder-list" aria-expanded="false" aria-autocomplete="list" />
         </label>
-        <div class="plan-head field paper">Plan a trip</div>
+        <button type="button" id="plan-head" class="plan-head field paper" aria-controls="finder-list" title="Show the trip">Plan a trip</button>
         <button type="button" id="mode-plan" class="round paper" aria-pressed="false" aria-label="Plan a trip" title="Plan a trip">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M8.5 18h5a3.5 3.5 0 0 0 0-7h-3a3.5 3.5 0 0 1 0-7h5" /></svg>
         </button>

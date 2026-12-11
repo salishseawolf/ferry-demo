@@ -84,7 +84,7 @@ impl Doc {
 type Schedules = HashMap<String, Arc<Doc>>;
 /// Each route's schedule for each trip day after the next, by date and
 /// route id.
-type DaysAhead = BTreeMap<String, HashMap<String, RouteSchedule>>;
+pub type DaysAhead = BTreeMap<String, HashMap<String, RouteSchedule>>;
 /// Each terminal's advice document, by WSF id.
 type AdviceDocs = HashMap<u32, Arc<Doc>>;
 /// The arrive-by lead (min) for each sailing, by terminal and departure.
@@ -475,6 +475,15 @@ async fn plan(
     let key = asked.key();
     if let Some((doc, left_s)) = state.cached_stats(&key) {
         return serve(Some(doc), left_s, &headers);
+    }
+    // A plan wants the fares, the history and the advice leads as well as
+    // the schedules: until all are here (restored from their snapshots at
+    // start, or on a first start loaded), it's still loading, and the page
+    // asks again shortly.
+    let complete =
+        state.fares().is_some() && state.plan_history().is_some() && state.advice_leads().is_some();
+    if !complete {
+        return serve(None, 1, &headers);
     }
     match planning::answer(&state, &asked, now) {
         Ok(found) => {
@@ -1158,6 +1167,23 @@ mod tests {
             published_thru: None,
         };
         state.set_schedules(HashMap::from([(schedule.route.clone(), schedule)]));
+        // Still loading until the leads, history and fares are here too.
+        for set in 0..3 {
+            assert_eq!(
+                get(&state, path, None).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            match set {
+                0 => state.set_advice_leads(Leads::new()),
+                1 => state.set_plan_history(History::default()),
+                _ => state.set_fares(FareSeasons::from_snapshot(
+                    serde_json::from_value(serde_json::json!({
+                        "seasons": [], "thru": 0, "flushed_ms": null, "at_ms": 0
+                    }))
+                    .unwrap(),
+                )),
+            }
+        }
         let (status, headers, body) = get(&state, path, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=60");
@@ -1167,7 +1193,7 @@ mod tests {
             departs,
             [now + calendar::HOUR_MS, now + 2 * calendar::HOUR_MS]
         );
-        // No fares loaded: not known.
+        // No season of fares for the day: not known.
         assert_eq!(plan.options[0].fare_cents, None);
         // Asked again while fresh: the same document.
         let (_, again, _) = get(&state, path, None).await;

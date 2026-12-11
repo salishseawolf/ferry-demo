@@ -275,6 +275,31 @@ pub async fn raw_since(pool: &PgPool, path: &str, since_ms: i64) -> Result<Vec<(
         .collect())
 }
 
+/// Saves snapshot `name` (see snapshot.rs), replacing the one before.
+pub async fn save_snapshot(pool: &PgPool, name: &str, body: &serde_json::Value) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO state_snapshots (name, saved_at, body) VALUES ($1, now(), $2)
+         ON CONFLICT (name) DO UPDATE SET saved_at = now(), body = excluded.body",
+    )
+    .bind(name)
+    .bind(sqlx::types::Json(body))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Snapshot `name` as saved, if it has been: when (epoch ms), and its body.
+pub async fn load_snapshot(pool: &PgPool, name: &str) -> Result<Option<(i64, String)>> {
+    let row = sqlx::query(
+        "SELECT (extract(epoch FROM saved_at) * 1000)::bigint AS saved_ms, body::text AS body
+         FROM state_snapshots WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| (r.get("saved_ms"), r.get("body"))))
+}
+
 /// `path`'s latest answer that came back whole, if any.
 pub async fn latest_raw(pool: &PgPool, path: &str) -> Result<Option<(i64, String)>> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(

@@ -243,6 +243,16 @@ Done 2026-12-09: `GET /api/v1/plan` (`crates/server/src/planning.rs`).
 - **Answer:** `Plan`, its `options` each a way there (`there`, one trip per
   part, with `stop_stays_ms`), and with a stay a way back, with legs,
   connections, risk, fares and the stay.
+- **Snapshots** (2026-12-10, `crates/server/src/snapshot.rs`, table
+  `state_snapshots`): the schedules, the days ahead, the fares, the
+  history summary and the advice leads are each saved as they're loaded
+  (the days ahead once the look-ahead is through), and all read back at
+  start, before anything is served (days gone by dropped), so a restart or
+  deploy doesn't leave plans without them; the loaders then refresh as
+  ever. Until the fares, history and leads are all here (on a first start,
+  with nothing saved), `/plan` answers 503 "still loading" and the page
+  asks again every 3 seconds. A card shows a muted "—" for a fare not
+  known.
 - **Today's default** `after` is now to the minute, so a minute's asks
   share one memoized plan.
 - **Sailings:** the published schedules for the trip day and the next (or,
@@ -292,12 +302,21 @@ switch with fields, and stops on the way:
   coming back (one way, straight back by the first way, after a stay, or
   back by a time; straight back since 2026-12-10, `stay_min=0`); then, side by side with "or" between, one or the other of
   "Arrive at the start terminal" (now by default) and "Arrive at the
-  destination terminal" (setting one clears the other). Coming back is
+  destination terminal" (setting one clears the other), with a ⇄ button
+  between that moves the time to the other end. Each time (and "Back at
+  the start by") is typed, forgivingly ("9", "930", "9:30p", "2130"; a
+  bare 12 is noon; `trip::read_time`), beside an AM/PM split-flap that
+  flips when pressed (folding as a departures board's does; instant with
+  reduced motion). Coming back is
   one way, after a stay of at least N hours, or back by a time (straight
   home, not back through the stops); its hours or time go on the row
   after. "Who's going" is folded into a line (vehicle,
   senior driver, passengers), open once it's other than a car and driver.
   They're kept across trips and modes.
+- **The address** follows the trip: pressing Plan, or choosing a way,
+  puts its link in the address bar (replacing the page's entry, no
+  reload). Once the map's been moved and the trip folded away, the "Plan
+  a trip" heading brings it back.
 - **Copy link** (beside Plan; `src/web/sharing.rs`): copies a link to the
   choices so far, or once planned to the plan with its way to go chosen,
   and puts it in the address bar too (for where the clipboard isn't
@@ -314,6 +333,22 @@ switch with fields, and stops on the way:
   is still loading schedules for says so and is asked for again every 3
   seconds; another refusal shows the server's reason ("WSF hasn't
   published schedules for … yet").
+- **Cards** (redone 2026-12-10, less text): when it sets out and, large,
+  when it arrives at the destination; a round trip's three times left to
+  right, labeled "In line" (or "Leave" from SeaTac), "Arrive" and "Back",
+  the arrival largest, then the first, then the return; the duration
+  (setting out to arriving) over the fare; a row of badges ("Cheaper" on another way that costs less than any listed
+  first, which is also tinted; "Tight connection" where a miss is
+  likely; and among all the ways shown, "Quickest", "Fewest ferries",
+  "Less driving", "Less waiting" and "Surest connection", each to the
+  best where not all are alike, times beating another by 10 minutes and
+  sharing within 5, `trip::badges`), and a timeline to scale: ferries ink with a boat,
+  drives ochre with a car, waits pale with a clock (each icon dropped
+  from a slice too narrow for it), a stay a marked notch. Only the chosen card shows its
+  steps, which end at "At Vashon Island 9:40 AM"; a round trip's are
+  split by a highlighted "3 h at Vashon Island · coming back" band. Drives
+  are one line, and only a likely miss, and the next boat then, are said
+  of a change.
 - **Ways to go:** the first two as cards, the rest under "Show N more"
   (open while one of them is chosen). Then **Other ways** (2026-12-10),
   from `/plan`'s `alternates`: for one-way trips without stops, up to 3

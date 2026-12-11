@@ -1403,8 +1403,8 @@ mod dom {
     use ferry_model::api::SEATAC_NAME;
 
     use crate::trip::{
-        MAX_PASSENGERS, MAX_STOPS, OptionView, PlanView, Return, SHOWN_OPTIONS, STOP_STAYS, Step,
-        StepKind,
+        MAX_PASSENGERS, MAX_STOPS, OptionView, PlanView, Return, SHOWN_OPTIONS, STOP_STAYS,
+        SpanKind, Step, StepKind,
     };
 
     use super::{
@@ -2190,31 +2190,83 @@ mod dom {
             ("back_by", "Back by"),
         ];
         options(&back, &choices, chosen);
-        // When: at the start or at the destination, one or the other (see
-        // TripForm::set), side by side with "or" between.
-        let when = add(document, &fields, "div", "plan-when", "");
-        let time = |label: &str, name: &str, value: &Option<String>| {
-            let wrap = add(document, &when, "label", "", "");
+        // A time as typed ("9:30", read by trip::read_time) and an AM/PM
+        // split-flap (its flip is web/setup.rs's). With `optional`, it may
+        // be left empty: no time.
+        let time = |parent: &Element, label: &str, name: &str, optional: bool| {
+            let wrap = add(document, parent, "label", "time-field", "");
             add(document, &wrap, "span", "", label);
-            let el = add(document, &wrap, "input", "", "");
-            set(&el, &[("data-plan", name), ("type", "time")]);
-            if let Some(clock) = value {
-                set(&el, &[("value", clock)]);
+            let row = add(document, &wrap, "div", "time-parts", "");
+            let parts = form.time_parts(name);
+            let text = add(document, &row, "input", "time-text", "");
+            set(
+                &text,
+                &[
+                    ("type", "text"),
+                    ("data-plan", &format!("{name}_text")),
+                    ("value", &form.time_text(name)),
+                    ("placeholder", if optional { "--:--" } else { "6:00" }),
+                    ("inputmode", "numeric"),
+                    ("autocomplete", "off"),
+                    ("spellcheck", "false"),
+                    ("aria-label", &format!("{label}, as 9:30")),
+                ],
+            );
+            let pm = parts.is_some_and(|(.., pm)| pm);
+            let (now, next) = if pm { ("PM", "AM") } else { ("AM", "PM") };
+            let flap = add(document, &row, "button", "flap", "");
+            set(
+                &flap,
+                &[
+                    ("type", "button"),
+                    ("data-plan-action", &format!("{name}_ampm")),
+                    ("aria-label", &format!("{now}: switch to {next}")),
+                ],
+            );
+            for (class, text) in [
+                ("half top now", now),
+                ("half bottom now", now),
+                ("half top next", next),
+                ("half bottom next", next),
+            ] {
+                let half = add(document, &flap, "span", class, text);
+                set(&half, &[("aria-hidden", "true")]);
+            }
+            if parts.is_none() {
+                set(&flap, &[("disabled", "")]);
             }
         };
+        // When: at the start or at the destination, one or the other (see
+        // TripForm::set), side by side, with "or" and a button between that
+        // moves the time to the other end.
+        let when = add(document, &fields, "div", "plan-when", "");
         let at_start = if form.from_airport {
             "Leave the airport"
         } else {
             "Arrive at the start terminal"
         };
-        time(at_start, "after", &form.after);
-        add(document, &when, "span", "or", "or");
+        time(&when, at_start, "after", true);
+        let between = add(document, &when, "div", "or", "");
+        add(document, &between, "span", "", "or");
+        let swap = add(document, &between, "button", "swap-times", "⇄");
+        set(
+            &swap,
+            &[
+                ("type", "button"),
+                ("data-plan-action", "swap_times"),
+                ("aria-label", "Move the time to the other end"),
+                ("title", "Move the time to the other end"),
+            ],
+        );
+        if form.after.is_none() && form.arrive_by.is_none() {
+            set(&swap, &[("disabled", "")]);
+        }
         let at_end = if form.to_airport {
             "Arrive at the airport"
         } else {
             "Arrive at the destination terminal"
         };
-        time(at_end, "arrive_by", &form.arrive_by);
+        time(&when, at_end, "arrive_by", true);
         match &form.back {
             Return::OneWay | Return::Straight => {}
             Return::Stay(hours) => {
@@ -2232,10 +2284,7 @@ mod dom {
                     ],
                 );
             }
-            Return::BackBy(clock) => {
-                let el = field("Back at the start by", "input", "back_by");
-                set(&el, &[("type", "time"), ("value", clock)]);
-            }
+            Return::BackBy(_) => time(&fields, "Back at the start by", "back_by", false),
         }
         // Who's going, folded into a line unless it's other than a car with
         // its driver.
@@ -2319,31 +2368,105 @@ mod dom {
         if !plan.status.is_empty() {
             add(document, parent, "p", "plan-status", &plan.status);
         }
-        // Way `i` (of the options, then the other ways) as a card.
+        // Way `i` (of the options, then the other ways) as a card: when
+        // it sets out and arrives (large), badges and the fare, and its
+        // timeline; chosen, its steps too (index.html shows them only
+        // then), a round trip's turn for home between.
         let card = |list: &Element, i: usize, option: &OptionView| {
-            let class = if i == plan.chosen {
-                "plan-option chosen"
-            } else {
-                "plan-option"
-            };
-            let item = add(document, list, "li", class, "");
+            let mut class = String::from("plan-option");
+            for (on, name) in [
+                (i == plan.chosen, " chosen"),
+                (option.cheaper, " cheaper"),
+                (option.home.is_some(), " round-trip"),
+            ] {
+                if on {
+                    class += name;
+                }
+            }
+            let item = add(document, list, "li", &class, "");
             let _ = item.set_attribute("data-plan-option", &i.to_string());
             let _ = item.set_attribute("tabindex", "0");
             if let Some(via) = &option.via {
                 add(document, &item, "div", "via", via);
             }
             let head = add(document, &item, "div", "head", "");
-            add(document, &head, "span", "when", &option.heading);
-            add(document, &head, "span", "summary", &option.summary);
+            let when = add(document, &head, "span", "when", "");
+            let _ = when.set_attribute("aria-label", &option.heading);
+            if option.marks.is_empty() {
+                add(document, &when, "span", "sets-out", &option.sets_out);
+                add(document, &when, "span", "arrow", " → ");
+                add(document, &when, "strong", "arrives", &option.arrives);
+            } else {
+                // A round trip's three times, each labeled, by tier.
+                for (k, mark) in option.marks.iter().enumerate() {
+                    if k > 0 {
+                        add(document, &when, "span", "arrow", " → ");
+                    }
+                    let class = format!("mark tier-{}", mark.tier);
+                    let el = add(document, &when, "span", &class, "");
+                    add(document, &el, "span", "label", &mark.label);
+                    add(document, &el, "span", "time", &mark.time);
+                }
+            }
+            // How long, over what it costs.
+            let cost = add(document, &head, "span", "cost", "");
+            add(document, &cost, "span", "duration", &option.duration);
+            match &option.fare {
+                Some(fare) => {
+                    add(document, &cost, "span", "fare", fare);
+                }
+                None => {
+                    let fare = add(document, &cost, "span", "fare unknown", "—");
+                    let _ = fare.set_attribute("title", "Fare not known");
+                }
+            }
+            // Badges, a row of their own under the times.
+            if option.cheaper || option.risky || !option.badges.is_empty() {
+                let tags = add(document, &item, "div", "tags", "");
+                if option.cheaper {
+                    add(document, &tags, "span", "badge cheaper", "Cheaper");
+                }
+                for badge in &option.badges {
+                    add(document, &tags, "span", "badge best", badge);
+                }
+                if option.risky {
+                    add(document, &tags, "span", "badge risky", "Tight connection");
+                }
+            }
+            // The timeline: each span's width by its time, but stays, which
+            // would swamp the rest, a mark between there and back.
+            let line = add(document, &item, "div", "timeline", "");
+            let _ = line.set_attribute("role", "img");
+            let _ = line.set_attribute("aria-label", &option.summary);
+            for span in &option.timeline {
+                let kind = match span.kind {
+                    SpanKind::Ferry => "ferry",
+                    SpanKind::Drive => "drive",
+                    SpanKind::Wait => "wait",
+                    SpanKind::Stay => "stay",
+                };
+                let seg = add(document, &line, "span", &format!("seg {kind}"), "");
+                let _ = seg.set_attribute("title", &span.label);
+                if span.kind != SpanKind::Stay {
+                    let minutes = (span.to_ms - span.from_ms) / 60_000;
+                    let _ = seg.set_attribute("style", &format!("flex-grow: {}", minutes.max(1)));
+                }
+            }
+            let detail = add(document, &item, "div", "plan-steps", "");
             if let Some(risk) = &option.risk {
-                let class = if option.risky { "risk risky" } else { "risk" };
-                add(document, &item, "div", class, risk);
+                add(document, &detail, "div", "risk risky", risk);
             }
-            add_steps(document, &item, &option.out);
+            add_steps(document, &detail, &option.out);
             if let Some(stay) = &option.stay {
-                add(document, &item, "div", "stay", stay);
+                add(
+                    document,
+                    &detail,
+                    "div",
+                    "turn",
+                    &format!("{stay} · coming back"),
+                );
             }
-            add_steps(document, &item, &option.back);
+            add_steps(document, &detail, &option.back);
         };
         // The first few, the rest folded under "Show more" (open while
         // one of them is chosen).
@@ -2491,6 +2614,7 @@ mod dom {
                 StepKind::Change => "change",
                 StepKind::Drive => "drive",
                 StepKind::Stop => "stop",
+                StepKind::Arrive => "arrive",
             };
             let item = add(document, &list, "li", class, &step.text);
             for detail in &step.details {

@@ -20,9 +20,11 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use ferry_model::api::{FareItem, Fares, Party, Quote, QuoteLine, Vehicle};
+use serde::{Deserialize, Serialize};
 
 use crate::calendar::{date_of, day_of, pacific_day};
 use crate::http::AppState;
+use crate::snapshot;
 use crate::wsf::{self, Wsf};
 
 /// How often to look for changed fares, and after a failed load, how soon
@@ -49,7 +51,7 @@ const PASSENGER: &str = "Passenger";
 pub type Table = BTreeMap<(u32, u32), Crossing>;
 
 /// The fares from one terminal to another.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Crossing {
     /// Where WSF collects which fares, in its words.
     pub collection: String,
@@ -72,6 +74,51 @@ pub struct FareSeasons {
     /// WSF's fares flush date when loaded, and when that was (epoch ms).
     flushed_ms: Option<i64>,
     at_ms: i64,
+}
+
+/// A season as kept: its first day, and its table as pairs.
+type SeasonSnapshot = (i64, Vec<((u32, u32), Crossing)>);
+
+/// Fares as snapshot.rs keeps them: each season's first day and table (as
+/// pairs, JSON's keys being text), and the rest of `FareSeasons`.
+#[derive(Serialize, Deserialize)]
+pub struct FaresSnapshot {
+    seasons: Vec<SeasonSnapshot>,
+    thru: i64,
+    flushed_ms: Option<i64>,
+    at_ms: i64,
+}
+
+impl FareSeasons {
+    pub fn snapshot(&self) -> FaresSnapshot {
+        FaresSnapshot {
+            seasons: (self.seasons.iter())
+                .map(|s| {
+                    (
+                        s.first,
+                        s.table.iter().map(|(k, v)| (*k, v.clone())).collect(),
+                    )
+                })
+                .collect(),
+            thru: self.thru,
+            flushed_ms: self.flushed_ms,
+            at_ms: self.at_ms,
+        }
+    }
+
+    pub fn from_snapshot(snapshot: FaresSnapshot) -> Self {
+        FareSeasons {
+            seasons: (snapshot.seasons.into_iter())
+                .map(|(first, table)| Season {
+                    first,
+                    table: Arc::new(table.into_iter().collect()),
+                })
+                .collect(),
+            thru: snapshot.thru,
+            flushed_ms: snapshot.flushed_ms,
+            at_ms: snapshot.at_ms,
+        }
+    }
 }
 
 /// Why there are no fares to show: a code for `ApiError` and why.
@@ -307,6 +354,7 @@ pub fn spawn(wsf: Arc<Wsf>, state: Arc<AppState>) {
                         seasons = ?starts,
                         "fares loaded"
                     );
+                    snapshot::keep(&state, snapshot::FARES, &fares.snapshot());
                     state.set_fares(fares);
                     CHECK
                 }

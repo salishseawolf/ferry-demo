@@ -177,7 +177,7 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       drives: o.querySelectorAll(".steps .drive").length,
       airport: [...o.querySelectorAll(".steps .drive")].some((d) => /Drive to SeaTac Airport/.test(d.textContent)),
       fromAirport: [...o.querySelectorAll(".steps .start")].some((d) => /Leave SeaTac Airport/.test(d.textContent)),
-      stay: !!o.querySelector(".stay"),
+      stay: !!o.querySelector(".turn"),
       when: o.querySelector(".when")?.textContent,
     })));
     // Fauntleroy to Vashon Island.
@@ -200,12 +200,16 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       more: document.querySelector("#finder-list .hit.selected .plan-more summary")?.textContent,
     }));
     check(`${size}: two ways shown, more folded`, folded.shown === Math.min(ways.length, 2) && (ways.length <= 2 || /^Show \d+ more$/.test(folded.more ?? "")), JSON.stringify(folded));
+    const planned = await page.evaluate(() => location.hash);
+    check(`${size}: the address is the plan`, /^#trip\?from=9&to=22&date=[\d-]+&plan=1&way=0$/.test(planned), planned);
     check(`${size}: ways to go tomorrow`, ways.length > 0 && ways[0].chosen && ways[0].ferries > 0, `${tomorrow}: ${ways.map((w) => w.when).join(", ")}`);
     if (ways.length > 1) {
       await page.evaluate(() => document.querySelectorAll("#finder-list .hit.selected .plan-option")[1].click());
       await wait(500);
       ways = await options();
       check(`${size}: another way chosen`, ways[1].chosen && !ways[0].chosen);
+      const address = await page.evaluate(() => location.hash);
+      check(`${size}: the address follows the way chosen`, /^#trip\?from=9&to=22&date=[\d-]+&plan=1&way=1$/.test(address), address);
       // Shared by link: copied and in the address bar; opened afresh, the
       // same plan, the same way chosen.
       await press("share");
@@ -222,8 +226,30 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
       check(`${size}: no page errors opening it`, shared.errors.length === 0, shared.errors.slice(0, 2).join(" | "));
       await shared.browser.close();
     }
-    // At Vashon by 10 AM: every way lands by then.
-    await field("arrive_by", "10:00");
+    // At Vashon by 10 AM: every way lands by then. The time typed (AM
+    // until flipped), its split-flap flipping to PM and back, and
+    // moved to the start and back by the button between.
+    await field("arrive_by_text", "10");
+    await wait(300);
+    const flap = () => page.evaluate(() => ({
+      text: document.querySelector('#finder-list .hit.selected [data-plan-action="arrive_by_ampm"] .now')?.textContent,
+      hour: document.querySelector('#finder-list .hit.selected [data-plan="arrive_by_text"]')?.value,
+      start: document.querySelector('#finder-list .hit.selected [data-plan="after_text"]')?.value,
+    }));
+    await press("arrive_by_ampm");
+    await wait(600);
+    const flippedPm = await flap();
+    await press("arrive_by_ampm");
+    await wait(600);
+    const flippedAm = await flap();
+    check(`${size}: the AM/PM flap flips`, flippedPm.text === "PM" && flippedAm.text === "AM" && flippedAm.hour === "10:00", JSON.stringify([flippedPm, flippedAm]));
+    await press("swap_times");
+    await wait(300);
+    const swapped = await flap();
+    await press("swap_times");
+    await wait(300);
+    const back = await flap();
+    check(`${size}: the time swaps ends`, swapped.start === "10:00" && swapped.hour === "" && back.hour === "10:00" && back.start === "", JSON.stringify([swapped, back]));
     await press("plan");
     await wait(2500);
     ways = await options();
@@ -233,7 +259,7 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
     };
     const lands = ways.map((w) => minutes(w.when.split("→")[1]));
     check(`${size}: arriving by a time`, ways.length > 0 && lands.every((m) => m <= 600), ways.map((w) => w.when).join(", "));
-    await field("arrive_by", "");
+    await field("arrive_by_text", "");
     // An hour at Southworth on the way.
     await press("add_stop");
     await wait(300);
@@ -309,6 +335,15 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
     check(`${size}: from the airport`, fromAirport === "SeaTac Airport → Vashon Island" && ways.length > 0 && ways.every((w) => w.fromAirport), `${fromAirport}: ${ways.map((w) => w.when).join(", ")}`);
     await press("from_terminal");
     await wait(300);
+    // A press on the map folds the trip away, as a pan does; its heading
+    // brings it back.
+    const isOpen = () => page.evaluate(() => document.getElementById("finder").classList.contains("open"));
+    await page.evaluate(() => document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+    await wait(300);
+    const putAway = !(await isOpen());
+    await page.click("#plan-head");
+    await wait(300);
+    check(`${size}: the trip's heading brings it back`, putAway && (await isOpen()));
     await page.click("#mode-plan");
     await wait(500);
     const searching = await page.evaluate(() => !document.getElementById("finder").classList.contains("planning") && getComputedStyle(document.querySelector("#finder .field")).display !== "none");

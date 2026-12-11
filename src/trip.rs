@@ -373,6 +373,36 @@ impl TripForm {
                     self.back = Return::BackBy(c);
                 }
             }
+            // A time as typed ("930", "9:30p", "21:30"; empty clears it
+            // but for back by), and AM or PM flipped by its flap.
+            (part, _) if part.ends_with("_text") => {
+                let time = part.trim_end_matches("_text");
+                let pm = self.time_parts(time).is_some_and(|(.., pm)| pm);
+                match read_time(value, pm) {
+                    Some(clock) => {
+                        self.set(time, &clock);
+                    }
+                    None if value.trim().is_empty() && time != "back_by" => {
+                        self.set(time, "");
+                    }
+                    None => {}
+                }
+            }
+            (part, _) if part.ends_with("_ampm") => {
+                let time = part.trim_end_matches("_ampm");
+                if let Some((hour, minute, pm)) = self.time_parts(time) {
+                    self.set(time, &twenty_four(hour, minute, !pm));
+                }
+            }
+            // The time moved to the other end: at the start, or at the
+            // destination.
+            ("swap_times", _) => {
+                if let Some(after) = self.after.take() {
+                    self.arrive_by = Some(after);
+                } else if let Some(by) = self.arrive_by.take() {
+                    self.after = Some(by);
+                }
+            }
             ("vehicle", _) => {
                 self.vehicle = match value {
                     "small_car" => Vehicle::SmallCar,
@@ -392,6 +422,29 @@ impl TripForm {
             *h = (*h).clamp(least, most);
         }
         *self != was
+    }
+
+    /// Time `name` (`after`, `arrive_by`, `back_by`) as its fields show it:
+    /// the hour 1 to 12, the minute, and whether PM; None if it isn't set.
+    pub fn time_parts(&self, name: &str) -> Option<(u32, u32, bool)> {
+        let clock = match name {
+            "after" => self.after.as_deref(),
+            "arrive_by" => self.arrive_by.as_deref(),
+            "back_by" => match &self.back {
+                Return::BackBy(clock) => Some(clock.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let (h, m) = clock.split_once(':')?;
+        let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+        Some((if h % 12 == 0 { 12 } else { h % 12 }, m, h >= 12))
+    }
+
+    /// Time `name` as its field shows it: "9:30", or empty.
+    pub fn time_text(&self, name: &str) -> String {
+        self.time_parts(name)
+            .map_or_else(String::new, |(h, m, _)| format!("{h}:{m:02}"))
     }
 
     /// The terminal chosen in field `name` (`from`, `to`, `stop:1`).
@@ -497,19 +550,142 @@ pub struct Known {
 pub struct OptionView {
     /// "By Bainbridge Island": for another way, the terminals it goes by.
     pub via: Option<String>,
-    /// "8:15 AM → 9:50 AM", with the day where it's not the one asked
-    /// for ("Dec 10, 3:50 PM → 4:20 PM").
+    /// When it sets out and arrives at the destination, each with the day
+    /// where it's not the one before ("Thu, 9:40 AM"); and as one line,
+    /// "8:15 AM → 9:50 AM".
+    pub sets_out: String,
+    pub arrives: String,
     pub heading: String,
-    /// "2 ferries · $33.25".
+    /// A round trip's: home again.
+    pub home: Option<String>,
+    /// A round trip's three times, in turn, each with its tier (1 the
+    /// most prominent): in line at the first terminal (2), at the
+    /// destination (1), and back home (3).
+    pub marks: Vec<TimeMark>,
+    /// "$33.25", if known; and from setting out to arriving at the
+    /// destination, "1 h 25 min".
+    pub fare: Option<String>,
+    pub duration: String,
+    /// "2 ferries · 1 drive · $33.25", for those who can't see the
+    /// timeline.
     pub summary: String,
-    /// The chance of a missed connection, in words, where there are any.
+    /// Another way that costs less than any of the ways listed first.
+    pub cheaper: bool,
+    /// What it does best of the ways shown ("Quickest", "Less driving"),
+    /// from its `stats` (see `badges`).
+    pub badges: Vec<&'static str>,
+    pub stats: WayStats,
+    /// The chance of a missed connection, in words, where it's not small.
     pub risk: Option<String>,
     pub risky: bool,
+    /// Its time from setting out to the end, in turn: each ferry, drive,
+    /// wait and stay.
+    pub timeline: Vec<Span>,
     /// The way there, its stops included.
     pub out: Vec<Step>,
     /// "3 h 45 min at Vashon Island", then the way back.
     pub stay: Option<String>,
     pub back: Vec<Step>,
+}
+
+/// What a way's badges are judged by: from setting out to arriving at the
+/// destination, time driving and waiting (in line and ashore between
+/// boats), ferries, changes of boat, and the chance of missing one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WayStats {
+    pub span_ms: i64,
+    pub drive_ms: i64,
+    pub wait_ms: i64,
+    pub ferries: usize,
+    pub changes: usize,
+    pub miss_chance: Option<f64>,
+}
+
+/// A count a badge goes to the least of, and by how much a way must beat
+/// another to earn it, and may miss the least by and still share it.
+type Count = fn(&WayStats) -> i64;
+const BADGE_MARGIN_MS: i64 = 10 * 60_000;
+const BADGE_TIE_MS: i64 = 5 * 60_000;
+
+/// The badges each way earns among `ways`, in turn: for each count, those
+/// best on it, where not every way is as good. Times count as told on the
+/// cards: a way must beat another by `BADGE_MARGIN_MS`, and those within
+/// `BADGE_TIE_MS` of the best share it. A badge for being surest of
+/// its connections is only among ways with a change of boat and a record.
+pub fn badges(ways: &[WayStats]) -> Vec<Vec<&'static str>> {
+    let mut out = vec![Vec::new(); ways.len()];
+    if ways.len() < 2 {
+        return out;
+    }
+    // Each badge, its count, and its margin and tie (in the count's units).
+    let counts: [(&'static str, Count, i64, i64); 4] = [
+        ("Quickest", |w| w.span_ms, BADGE_MARGIN_MS, BADGE_TIE_MS),
+        ("Fewest ferries", |w| w.ferries as i64, 1, 0),
+        (
+            "Less driving",
+            |w| w.drive_ms,
+            BADGE_MARGIN_MS,
+            BADGE_TIE_MS,
+        ),
+        ("Less waiting", |w| w.wait_ms, BADGE_MARGIN_MS, BADGE_TIE_MS),
+    ];
+    for (badge, count, margin, tie) in counts {
+        let values: Vec<i64> = ways.iter().map(count).collect();
+        let (Some(&least), Some(&most)) = (values.iter().min(), values.iter().max()) else {
+            continue;
+        };
+        if most - least >= margin {
+            for (i, v) in values.iter().enumerate() {
+                if *v - least <= tie {
+                    out[i].push(badge);
+                }
+            }
+        }
+    }
+    // In whole tenths of a percent, so near-equal chances are equal.
+    let surety: Vec<Option<i64>> = (ways.iter())
+        .map(|w| (w.changes > 0).then_some(w.miss_chance).flatten())
+        .map(|p| p.map(|p| (p * 1000.0).round() as i64))
+        .collect();
+    let judged: Vec<i64> = surety.iter().flatten().copied().collect();
+    if judged.len() >= 2 && judged.iter().min() < judged.iter().max() {
+        let least = judged.iter().min().copied();
+        for (i, p) in surety.iter().enumerate() {
+            if *p == least {
+                out[i].push("Surest connection");
+            }
+        }
+    }
+    out
+}
+
+/// A time on a card: what it's of ("Be at Fauntleroy"), when, and its
+/// tier, 1 the most prominent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimeMark {
+    pub label: String,
+    pub time: String,
+    pub tier: u8,
+}
+
+/// A stretch of a way's time, for its timeline: what, from when to when
+/// (ms), and in words ("8:15 AM Fauntleroy → Vashon Island").
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub kind: SpanKind,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanKind {
+    Ferry,
+    Drive,
+    /// In line, or ashore between boats.
+    Wait,
+    /// At a stop on the way, or at the far end of a round trip.
+    Stay,
 }
 
 /// A line of a way to go.
@@ -532,6 +708,8 @@ pub enum StepKind {
     Drive,
     /// Time at a stop on the way.
     Stop,
+    /// At the destination, or home again.
+    Arrive,
 }
 
 /// How to write what the details show: a terminal's name, a time ("5:03
@@ -596,6 +774,21 @@ pub fn view(
                     ..option(o, &(words.name)(plan.to), &asked_day, words)
                 })
                 .collect();
+            // Another way that costs less than any listed first.
+            let least = plan.options.iter().filter_map(|o| o.fare_cents).min();
+            for (view, other) in view.alternates.iter_mut().zip(&plan.alternates) {
+                view.cheaper = matches!((other.fare_cents, least), (Some(f), Some(l)) if f < l);
+            }
+            // What each way does best of all those shown.
+            let stats: Vec<WayStats> = (view.options.iter().chain(&view.alternates))
+                .map(|o| o.stats.clone())
+                .collect();
+            let earned = badges(&stats);
+            for (way, badges) in
+                (view.options.iter_mut().chain(view.alternates.iter_mut())).zip(earned)
+            {
+                way.badges = badges;
+            }
             let ways = view.options.len() + view.alternates.len();
             view.chosen = chosen.min(ways.saturating_sub(1));
             if view.options.is_empty() {
@@ -635,6 +828,52 @@ pub fn named(typed: &str, terminals: &[(u32, String)]) -> Option<u32> {
     (terminals.iter())
         .find(|(_, name)| name.trim().eq_ignore_ascii_case(typed))
         .map(|&(id, _)| id)
+}
+
+/// A time as typed, as a clock time (`21:30`): "9", "930", "9:30",
+/// "0930", with "a", "am", "p" or "pm" after it, or 13 to 23 for an hour
+/// after noon (and 12 for noon); otherwise AM or PM as `pm`. None if it
+/// isn't one.
+pub fn read_time(text: &str, pm: bool) -> Option<String> {
+    let text: String = text.to_ascii_lowercase().split_whitespace().collect();
+    let (digits, said) = if let Some(t) = text.strip_suffix("pm").or(text.strip_suffix('p')) {
+        (t, Some(true))
+    } else if let Some(t) = text.strip_suffix("am").or(text.strip_suffix('a')) {
+        (t, Some(false))
+    } else {
+        (text.as_str(), None)
+    };
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) if m.len() == 2 => (h, m),
+        Some(_) => return None,
+        None => match digits.len() {
+            1 | 2 => (digits, "0"),
+            3 => digits.split_at(1),
+            4 => digits.split_at(2),
+            _ => return None,
+        },
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(h) || !all_digits(m) {
+        return None;
+    }
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    if m > 59 || h > 23 || (said.is_some() && !(1..=12).contains(&h)) {
+        return None;
+    }
+    let (hour, pm) = match (h, said) {
+        (0, _) => (12, false),
+        (13.., _) => (h - 12, true),
+        (12, None) => (12, true),
+        (_, Some(said)) => (h, said),
+        (_, None) => (h, pm),
+    };
+    Some(twenty_four(hour, m, pm))
+}
+
+/// `hour` (1 to 12) and `minute`, AM or PM, as a clock time (`21:05`).
+fn twenty_four(hour: u32, minute: u32, pm: bool) -> String {
+    format!("{:02}:{minute:02}", hour % 12 + if pm { 12 } else { 0 })
 }
 
 /// "By Bainbridge Island", "By Southworth and Fauntleroy": the terminals
@@ -749,19 +988,14 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
         1 => summary.push("1 drive".into()),
         n => summary.push(format!("{n} drives")),
     }
-    let between_ms: i64 = trips.iter().map(|t| t.wait_ms).sum();
-    if between_ms > 0 {
-        summary.push(format!("{} between boats", duration(between_ms)));
-    }
-    summary.push(o.fare_cents.map_or_else(|| "fare unknown".into(), dollars));
-    let changes: usize = trips.iter().map(|t| t.connections.len()).sum();
-    let risk = (changes > 0).then(|| match o.miss_chance {
-        Some(p) if p < SMALL_CHANCE => "Connections are usually made".to_string(),
-        Some(p) => format!("About 1 in {:.0} chance of missing a connection", 1.0 / p),
-        None => "No record yet to judge the connections by".to_string(),
-    });
+    let fare = o.fare_cents.map(dollars);
+    summary.push(fare.clone().unwrap_or_else(|| "fare unknown".into()));
+    let risky = o.miss_chance.is_some_and(|p| p >= SMALL_CHANCE);
+    let risk = (o.miss_chance)
+        .filter(|_| risky)
+        .map(|p| format!("About 1 in {:.0} chance of missing a connection", 1.0 / p));
     let first = &o.there[0];
-    let last = trips[trips.len() - 1];
+    let there_end = &o.there[o.there.len() - 1];
     let mut out = Vec::new();
     for (i, part) in o.there.iter().enumerate() {
         out.extend(steps(part, i == 0, words));
@@ -774,25 +1008,201 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
             });
         }
     }
-    // From the airport, it starts on leaving it.
-    let starts_ms =
-        (first.start_drive.as_ref()).map_or(first.departs_ms, |d| first.arrive_by_ms - d.ms);
+    let arrive = |at: &str, ms: i64| Step {
+        kind: StepKind::Arrive,
+        text: format!("At {at} {}", (words.clock)(ms as f64)),
+        details: Vec::new(),
+    };
+    // Where a trip ends: off its last boat, or driven on.
+    let end = |t: &PlanTrip| {
+        let at = t
+            .end_drive
+            .as_ref()
+            .map_or(t.legs[t.legs.len() - 1].to, |d| d.to);
+        (words.name)(at)
+    };
+    out.push(arrive(&end(there_end), there_end.arrives_ms));
+    let mut back = (o.back.as_ref()).map_or_else(Vec::new, |b| steps(b, true, words));
+    if let Some(b) = &o.back {
+        back.push(arrive(&end(b), b.arrives_ms));
+    }
+    // It starts with its first boat, or with a drive to it, on leaving.
+    let starts_ms = match first.start_drive {
+        Some(_) => sets_out_ms(first),
+        None => first.departs_ms,
+    };
+    let sets_out = when(starts_ms, asked_day);
+    let arrives = when(there_end.arrives_ms, &(words.day)(starts_ms as f64));
+    let timeline_spans = timeline(o, words);
+    let stats = way_stats(o, starts_ms, there_end.arrives_ms, &timeline_spans);
+    // A round trip's: in line at the first terminal (or leaving the
+    // airport), at the destination, and home again.
+    let marks = match &o.back {
+        None => Vec::new(),
+        Some(b) => {
+            // Short, to fit side by side; the steps name the places.
+            let (label, at_ms) = match &first.start_drive {
+                Some(_) => ("Leave", sets_out_ms(first)),
+                None => ("In line", first.arrive_by_ms),
+            };
+            let mark = |label: &str, time: String, tier| TimeMark {
+                label: label.to_string(),
+                time,
+                tier,
+            };
+            vec![
+                mark(label, when(at_ms, asked_day), 2),
+                mark(
+                    "Arrive",
+                    when(there_end.arrives_ms, &(words.day)(at_ms as f64)),
+                    1,
+                ),
+                mark(
+                    "Back",
+                    when(b.arrives_ms, &(words.day)(there_end.arrives_ms as f64)),
+                    3,
+                ),
+            ]
+        }
+    };
     OptionView {
         via: None,
-        heading: format!(
-            "{} → {}",
-            when(starts_ms, asked_day),
-            when(last.arrives_ms, &(words.day)(starts_ms as f64))
-        ),
+        heading: format!("{sets_out} → {arrives}"),
+        home: (o.back.as_ref())
+            .map(|b| when(b.arrives_ms, &(words.day)(there_end.arrives_ms as f64))),
+        sets_out,
+        arrives,
+        marks,
+        fare,
         summary: summary.join(" · "),
-        risky: o.miss_chance.is_some_and(|p| p >= SMALL_CHANCE),
+        cheaper: false,
+        badges: Vec::new(),
+        duration: duration(stats.span_ms),
+        stats,
+        risky,
         risk,
+        timeline: timeline_spans,
         out,
         stay: o.stay_ms.map(|ms| format!("{} at {to}", duration(ms))),
-        back: o
-            .back
-            .as_ref()
-            .map_or_else(Vec::new, |b| steps(b, true, words)),
+        back,
+    }
+}
+
+/// A way's counts for its badges: from setting out (`from_ms`, in line or
+/// leaving the airport) to arriving (`to_ms`), and from its `spans` the
+/// time driving and waiting, there and back.
+fn way_stats(o: &PlanOption, from_ms: i64, to_ms: i64, spans: &[Span]) -> WayStats {
+    let first = &o.there[0];
+    let from_ms = from_ms.min(sets_out_ms(first));
+    let time_in = |kind| -> i64 {
+        (spans.iter())
+            .filter(|s| s.kind == kind)
+            .map(|s| s.to_ms - s.from_ms)
+            .sum()
+    };
+    let trips = || o.there.iter().chain(&o.back);
+    WayStats {
+        span_ms: to_ms - from_ms,
+        drive_ms: time_in(SpanKind::Drive),
+        wait_ms: time_in(SpanKind::Wait),
+        ferries: trips().map(|t| t.legs.len()).sum(),
+        changes: trips().map(|t| t.connections.len()).sum(),
+        miss_chance: o.miss_chance,
+    }
+}
+
+/// When a trip sets out: in line at the first terminal, or from the
+/// airport (or another terminal), on leaving it.
+fn sets_out_ms(trip: &PlanTrip) -> i64 {
+    trip.arrive_by_ms - trip.start_drive.as_ref().map_or(0, |d| d.ms)
+}
+
+/// A way's time, in turn: each trip's (`trip_spans`), and the stays at
+/// stops and at the far end between.
+fn timeline(o: &PlanOption, words: &Words) -> Vec<Span> {
+    let mut spans = Vec::new();
+    for (i, part) in o.there.iter().enumerate() {
+        trip_spans(&mut spans, part, words);
+        if let (Some(next), Some(stay_ms)) = (o.there.get(i + 1), o.stop_stays_ms.get(i)) {
+            let at = (words.name)(part.legs[part.legs.len() - 1].to);
+            let label = format!("{} at {at}", duration(*stay_ms));
+            push_span(
+                &mut spans,
+                SpanKind::Stay,
+                part.arrives_ms,
+                sets_out_ms(next),
+                label,
+            );
+        }
+    }
+    if let (Some(back), Some(stay_ms)) = (&o.back, o.stay_ms) {
+        let there = &o.there[o.there.len() - 1];
+        let label = format!("{} there", duration(stay_ms));
+        push_span(
+            &mut spans,
+            SpanKind::Stay,
+            there.arrives_ms,
+            sets_out_ms(back),
+            label,
+        );
+        trip_spans(&mut spans, back, words);
+    }
+    spans
+}
+
+/// A trip's time: the drive to its first terminal, the wait in line, each
+/// ferry, drive and wait between boats, and the drive at the end.
+fn trip_spans(spans: &mut Vec<Span>, trip: &PlanTrip, words: &Words) {
+    let (name, clock) = (words.name, words.clock);
+    if let Some(d) = &trip.start_drive {
+        let label = format!("Drive to {}", name(d.to));
+        push_span(
+            spans,
+            SpanKind::Drive,
+            trip.arrive_by_ms - d.ms,
+            trip.arrive_by_ms,
+            label,
+        );
+    }
+    let mut ready_ms = trip.arrive_by_ms;
+    for (i, leg) in trip.legs.iter().enumerate() {
+        let label = format!("In line at {}", name(leg.from));
+        push_span(spans, SpanKind::Wait, ready_ms, leg.departs_ms, label);
+        let label = format!(
+            "{} {} → {}",
+            clock(leg.departs_ms as f64),
+            name(leg.from),
+            name(leg.to)
+        );
+        push_span(
+            spans,
+            SpanKind::Ferry,
+            leg.departs_ms,
+            leg.arrives_ms,
+            label,
+        );
+        ready_ms = leg.arrives_ms;
+        if let Some(d) = trip.connections.get(i).and_then(|c| c.drive.as_ref()) {
+            let label = format!("Drive to {}", name(d.to));
+            push_span(spans, SpanKind::Drive, ready_ms, ready_ms + d.ms, label);
+            ready_ms += d.ms;
+        }
+    }
+    if let Some(d) = &trip.end_drive {
+        let label = format!("Drive to {}", name(d.to));
+        push_span(spans, SpanKind::Drive, ready_ms, trip.arrives_ms, label);
+    }
+}
+
+/// A span of `kind` from `from_ms` to `to_ms`, if it lasts at all.
+fn push_span(spans: &mut Vec<Span>, kind: SpanKind, from_ms: i64, to_ms: i64, label: String) {
+    if to_ms > from_ms {
+        spans.push(Span {
+            kind,
+            from_ms,
+            to_ms,
+            label,
+        });
     }
 }
 
@@ -833,9 +1243,7 @@ fn steps(trip: &PlanTrip, first: bool, words: &Words) -> Vec<Step> {
     }
     // To the airport: the drive there, and when.
     if let Some(d) = &trip.end_drive {
-        let mut step = drive(d, words);
-        step.text += &format!(", there by {}", clock(trip.arrives_ms as f64));
-        steps.push(step);
+        steps.push(drive(d, words));
     }
     steps
 }
@@ -872,13 +1280,11 @@ fn ferry(leg: &PlanLeg, words: &Words) -> Step {
 fn drive(d: &PlanDrive, words: &Words) -> Step {
     let five_ms = 5 * 60_000;
     let about = duration((d.ms + five_ms / 2) / five_ms * five_ms);
-    let rush = if d.rush { " (busy time)" } else { "" };
+    let busy = if d.rush { " (busy)" } else { "" };
     Step {
         kind: StepKind::Drive,
-        text: format!("Drive to {}, about {about}{rush}", (words.name)(d.to)),
-        details: vec![
-            "Free-flow time, padded for traffic and getting from one line to the next".into(),
-        ],
+        text: format!("Drive to {}, about {about}{busy}", (words.name)(d.to)),
+        details: Vec::new(),
     }
 }
 
@@ -886,25 +1292,17 @@ fn change(c: &PlanConnection, incoming: &PlanLeg, words: &Words) -> Step {
     let (name, clock) = (words.name, words.clock);
     let off_ms = incoming.arrives_ms + c.drive.as_ref().map_or(0, |d| d.ms);
     let ashore = duration(c.arrive_by_ms - off_ms);
-    let mut details = vec![match c.miss_chance {
-        Some(p) if p < SMALL_CHANCE => {
-            format!("Made in nearly all of {} past sailings", c.observations)
-        }
-        Some(p) => format!(
+    // Only what's worth knowing: a connection often missed, and what then.
+    let mut details = Vec::new();
+    if let Some(p) = c.miss_chance.filter(|&p| p >= SMALL_CHANCE) {
+        details.push(format!(
             "Missed about 1 in {:.0}, from {} past sailings",
             1.0 / p,
             c.observations
-        ),
-        None => "No record yet of how late the boat in runs".into(),
-    }];
-    if c.few_observations && c.observations > 0 {
-        details.push("Few sailings to go on".into());
+        ));
     }
     if let Some(next) = c.next_departs_ms {
-        details.push(format!(
-            "If missed, the next boat is at {}",
-            clock(next as f64)
-        ));
+        details.push(format!("If missed: {}", clock(next as f64)));
     }
     Step {
         kind: StepKind::Change,
@@ -1155,7 +1553,14 @@ mod tests {
         );
         let o = &view.options[0];
         assert_eq!(o.heading, "8:15 → 9:40");
-        assert_eq!(o.summary, "2 ferries · 45 min between boats · $20.00");
+        assert_eq!((o.sets_out.as_str(), o.arrives.as_str()), ("8:15", "9:40"));
+        assert_eq!(
+            (o.fare.as_deref(), o.home.as_deref()),
+            (Some("$20.00"), None)
+        );
+        // In line by 7:55, at Southworth 9:40.
+        assert_eq!(o.duration, "1 h 45 min");
+        assert_eq!(o.summary, "2 ferries · $20.00");
         assert_eq!(
             o.risk.as_deref(),
             Some("About 1 in 8 chance of missing a connection")
@@ -1169,16 +1574,21 @@ mod tests {
                 "8:15 Fauntleroy → Vashon Island 8:35 · Kitsap",
                 "Change at Vashon Island: in line by 9:00 (25 min to spare)",
                 "9:20 Vashon Island → Southworth 9:40 · Kitsap",
+                "At Southworth 9:40",
             ]
         );
         assert_eq!(
             o.out[2].details,
             [
                 "Missed about 1 in 8, from 8 past sailings",
-                "Few sailings to go on",
-                "If missed, the next boat is at 11:00",
+                "If missed: 11:00"
             ]
         );
+        // Its timeline: in line, the boat, ashore, the boat.
+        let kinds: Vec<SpanKind> = o.timeline.iter().map(|s| s.kind).collect();
+        use SpanKind::{Ferry as F, Wait as W};
+        assert_eq!(kinds, [W, F, W, F]);
+        assert_eq!(o.timeline[1].label, "8:15 Fauntleroy → Vashon Island");
         assert_eq!(lit_pairs(&plan, 0), [(9, 22), (22, 20)]);
     }
 
@@ -1207,7 +1617,7 @@ mod tests {
         let o = &view.options[0];
         let kinds: Vec<StepKind> = o.out.iter().map(|s| s.kind).collect();
         use StepKind::*;
-        assert_eq!(kinds, [Start, Ferry, Stop, Start, Ferry]);
+        assert_eq!(kinds, [Start, Ferry, Stop, Start, Ferry, Arrive]);
         assert_eq!(o.out[2].text, "1 h 40 min at Vashon Island");
         assert_eq!(o.out[3].text, "Back in line at Vashon Island by 10:15");
         assert_eq!(o.summary, "2 ferries · $20.00");
@@ -1236,19 +1646,17 @@ mod tests {
         }]);
         let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
         let o = &view.options[0];
-        assert_eq!(
-            o.summary,
-            "2 ferries · 1 drive · 45 min between boats · $20.00"
-        );
+        assert_eq!(o.summary, "2 ferries · 1 drive · $20.00");
         let texts: Vec<&str> = o.out.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
             texts,
             [
                 "Be at Fauntleroy by 7:55",
                 "8:15 Fauntleroy → Vashon Island 8:35 · Kitsap",
-                "Drive to Southworth, about 25 min (busy time)",
+                "Drive to Southworth, about 25 min (busy)",
                 "Change at Southworth: in line by 9:00 (2 min to spare)",
                 "9:20 Southworth → Edmonds 9:40 · Kitsap",
+                "At Edmonds 9:40",
             ]
         );
         assert_eq!(o.out[2].kind, StepKind::Drive);
@@ -1397,17 +1805,27 @@ mod tests {
         let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
         let o = &view.options[0];
         assert!(o.summary.contains("2 drives"), "{}", o.summary);
+        // Three times, the destination's foremost: in line at Fauntleroy,
+        // at the airport, and home.
+        let marks: Vec<(&str, &str, u8)> = (o.marks.iter())
+            .map(|m| (m.label.as_str(), m.time.as_str(), m.tier))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("In line", "7:55", 2),
+                ("Arrive", "10:05", 1),
+                ("Back", "9:40", 3),
+            ]
+        );
         assert_eq!(lit_drives(&plan, 0), [(20, SEATAC), (SEATAC, 9)]);
         let text = |steps: &[Step]| steps.iter().map(|s| s.text.clone()).collect::<Vec<_>>();
-        assert_eq!(
-            text(&o.out).last().unwrap(),
-            "Drive to SeaTac Airport, about 25 min, there by 10:05"
-        );
+        assert_eq!(text(&o.out).last().unwrap(), "At SeaTac Airport 10:05");
         assert_eq!(
             text(&o.back)[..3],
             [
                 "Leave SeaTac Airport by 14:30",
-                "Drive to Fauntleroy, about 30 min (busy time)",
+                "Drive to Fauntleroy, about 30 min (busy)",
                 "Be at Fauntleroy by 15:00",
             ]
         );
@@ -1456,6 +1874,63 @@ mod tests {
     }
 
     #[test]
+    fn awards_badges_for_what_a_way_does_best() {
+        let min = |m: i64| m * 60_000;
+        let way = |span, drive, wait, ferries, changes, miss| WayStats {
+            span_ms: min(span),
+            drive_ms: min(drive),
+            wait_ms: min(wait),
+            ferries,
+            changes,
+            miss_chance: miss,
+        };
+        let ways = [
+            // The direct boat: no drive, a long wait in line.
+            way(90, 0, 40, 1, 0, Some(0.0)),
+            // A drive to another boat: quicker, less waiting.
+            way(70, 45, 10, 1, 0, Some(0.0)),
+            // Two boats, a change often made, sometimes missed.
+            way(100, 0, 30, 2, 1, Some(0.1)),
+            way(120, 0, 30, 2, 1, Some(0.01)),
+        ];
+        let got = badges(&ways);
+        assert_eq!(got[0], ["Fewest ferries", "Less driving"]);
+        assert_eq!(got[1], ["Quickest", "Fewest ferries", "Less waiting"]);
+        assert_eq!(got[2], ["Less driving"]);
+        assert_eq!(got[3], ["Less driving", "Surest connection"]);
+        // Within a few minutes: alike.
+        let near = [way(90, 30, 20, 1, 0, None), way(86, 26, 20, 1, 0, None)];
+        assert!(badges(&near).iter().all(Vec::is_empty));
+        // All alike: nothing to tell them apart.
+        assert!(
+            badges(&[ways[0].clone(), ways[0].clone()])
+                .iter()
+                .all(Vec::is_empty)
+        );
+        assert!(badges(&ways[..1])[0].is_empty());
+    }
+
+    #[test]
+    fn marks_a_cheaper_other_way() {
+        // The listed way is $20; another for $10 is cheaper, one for $25
+        // not.
+        let mut plan = plan();
+        let other = |cents| PlanOption {
+            miss_chance: None,
+            fare_cents: Some(cents),
+            there: vec![two_boats()],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        };
+        plan.alternates = vec![other(1000), other(2500)];
+        let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
+        let cheaper: Vec<bool> = view.alternates.iter().map(|o| o.cheaper).collect();
+        assert_eq!(cheaper, [true, false]);
+        assert!(!view.options[0].cheaper);
+    }
+
+    #[test]
     fn offers_other_ways() {
         // The two boats, and another way: Kingston's boat to Edmonds.
         let mut plan = plan();
@@ -1481,6 +1956,67 @@ mod tests {
         assert_eq!(view.chosen, 1);
         assert_eq!(lit_pairs(&plan, 1), [(12, 8)]);
         assert_eq!(lit_pairs(&plan, 0), [(9, 22), (22, 20)]);
+    }
+
+    #[test]
+    fn reads_typed_times() {
+        let am = |t: &str| read_time(t, false);
+        assert_eq!(am("9").as_deref(), Some("09:00"));
+        assert_eq!(am("930").as_deref(), Some("09:30"));
+        assert_eq!(am("9:30").as_deref(), Some("09:30"));
+        assert_eq!(am("0930").as_deref(), Some("09:30"));
+        assert_eq!(am("9:30 PM").as_deref(), Some("21:30"));
+        assert_eq!(am("930p").as_deref(), Some("21:30"));
+        assert_eq!(am("2130").as_deref(), Some("21:30"));
+        assert_eq!(am("12").as_deref(), Some("12:00"));
+        assert_eq!(am("12a").as_deref(), Some("00:00"));
+        assert_eq!(am("0").as_deref(), Some("00:00"));
+        // As the flap has it, unless said.
+        assert_eq!(read_time("930", true).as_deref(), Some("21:30"));
+        assert_eq!(read_time("930a", true).as_deref(), Some("09:30"));
+        for bad in [
+            "", "noon", "9:3", "960", "24", "13p", "12345", "9:30x", ":30",
+        ] {
+            assert_eq!(am(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn sets_times_as_typed_and_flipped() {
+        let mut form = chosen();
+        // No time yet: nothing to flip.
+        assert!(!form.set("after_ampm", ""));
+        assert!(form.set("after_text", "945"));
+        assert_eq!(form.after.as_deref(), Some("09:45"));
+        assert_eq!(form.time_text("after"), "9:45");
+        assert!(form.set("after_ampm", ""));
+        assert_eq!(form.after.as_deref(), Some("21:45"));
+        // Typed again, the flap's PM holds.
+        assert!(form.set("after_text", "10"));
+        assert_eq!(form.after.as_deref(), Some("22:00"));
+        assert_eq!(form.time_parts("after"), Some((10, 0, true)));
+        // Not a time: no change.
+        assert!(!form.set("after_text", "soon"));
+        // Moved to the other end, and back.
+        assert!(form.set("swap_times", ""));
+        assert_eq!(
+            (form.after.as_deref(), form.arrive_by.as_deref()),
+            (None, Some("22:00"))
+        );
+        assert!(form.set("swap_times", ""));
+        assert_eq!(
+            (form.after.as_deref(), form.arrive_by.as_deref()),
+            (Some("22:00"), None)
+        );
+        // Empty clears it; back by keeps one.
+        assert!(form.set("after_text", ""));
+        assert_eq!(form.after, None);
+        assert!(!form.set("swap_times", ""));
+        form.set("return", "back_by");
+        assert!(form.set("back_by_ampm", ""));
+        assert_eq!(form.back, Return::BackBy("06:00".into()));
+        assert!(!form.set("back_by_text", ""));
+        assert_eq!(form.time_text("back_by"), "6:00");
     }
 
     #[test]

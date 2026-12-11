@@ -26,6 +26,7 @@ mod published;
 mod reference;
 mod sailings;
 mod schedule;
+mod snapshot;
 mod stats;
 mod wsf;
 
@@ -76,6 +77,9 @@ async fn main() -> Result<()> {
         ),
     }
     let state = Arc::new(http::AppState::default());
+    // What was held before the restart, before anything's served or
+    // loaded again (snapshot.rs).
+    snapshot::restore(&pool, &state, wsf::now_ms()).await;
     let _ = state.db.set(pool.clone());
 
     let wsf = match (config.replay, config.wsdot_api_key) {

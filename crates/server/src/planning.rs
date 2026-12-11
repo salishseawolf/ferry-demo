@@ -14,6 +14,7 @@ use anyhow::Result;
 use ferry_model::api::{
     Mode, Party, Plan, PlanOption, PlanStay, PlanStop, SEATAC, ScheduleDay, is_place,
 };
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::advice::{self, guidance_lead_min};
@@ -22,6 +23,7 @@ use crate::drives::Drives;
 use crate::fares;
 use crate::http::AppState;
 use crate::plan::{self, Inputs, Lateness, Query, Ride, Stay, Visit};
+use crate::snapshot;
 
 /// How far back the history goes for lateness, and for crossing times.
 const LATENESS_DAYS: i32 = 56;
@@ -87,6 +89,30 @@ impl History {
     }
 }
 
+/// The history as snapshot.rs keeps it: its maps as pairs, JSON's keys
+/// being text.
+#[derive(Serialize, Deserialize)]
+pub struct HistorySnapshot {
+    sailings: Vec<((u32, u32), Vec<PastSailing>)>,
+    crossing_min: Vec<((u32, u32), f64)>,
+}
+
+impl History {
+    pub fn snapshot(&self) -> HistorySnapshot {
+        HistorySnapshot {
+            sailings: self.sailings.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            crossing_min: self.crossing_min.iter().map(|(k, v)| (*k, *v)).collect(),
+        }
+    }
+
+    pub fn from_snapshot(snapshot: HistorySnapshot) -> Self {
+        History {
+            sailings: snapshot.sailings.into_iter().collect(),
+            crossing_min: snapshot.crossing_min.into_iter().collect(),
+        }
+    }
+}
+
 /// Sums up the history (see `History`).
 async fn load_history(pool: &PgPool) -> Result<History> {
     let left: Vec<(i32, i32, i64, i32)> = sqlx::query_as(
@@ -145,6 +171,7 @@ pub fn spawn(pool: PgPool, state: Arc<AppState>) {
                 Ok(history) => {
                     let pairs = history.sailings.len();
                     tracing::info!(pairs, "planning history summed up");
+                    snapshot::keep(&state, snapshot::HISTORY, &history.snapshot());
                     state.set_plan_history(history);
                     HISTORY_EVERY
                 }
