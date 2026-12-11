@@ -6,15 +6,36 @@
 
 use serde::{Deserialize, Serialize};
 
-/// `GET /network`: the terminals, the legs between them, and the routes
-/// riders know. Changes rarely.
+/// `GET /network`: the terminals, the legs between them, the routes
+/// riders know, and the roads of the trip planner's drives. Changes
+/// rarely.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Network {
     pub terminals: Vec<NetworkTerminal>,
     pub legs: Vec<NetworkLeg>,
     pub routes: Vec<NetworkRoute>,
+    /// The roads the trip planner's drives take (between terminals, and to
+    /// SeaTac), each stretch once, and which each pair of ends takes.
+    #[serde(default)]
+    pub roads: Vec<NetworkRoad>,
+    #[serde(default)]
+    pub drives: Vec<NetworkDrive>,
     /// Credits the data's licenses require, to show with the map.
     pub attribution: Vec<String>,
+}
+
+/// A stretch of road, as [lon, lat] points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkRoad {
+    pub points: Vec<[f64; 2]>,
+}
+
+/// A drive between two ends (terminals, or a terminal and `SEATAC`),
+/// either way: the roads it takes, by index into `Network::roads`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkDrive {
+    pub ends: [u32; 2],
+    pub roads: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -567,6 +588,11 @@ pub struct Plan {
     pub stay: Option<PlanStay>,
     /// The first few, first leaving first.
     pub options: Vec<PlanOption>,
+    /// Other ways by other ferries, driving from the start or to the end
+    /// if that helps (Bremerton to Seattle by Bainbridge): the first to
+    /// arrive of each, first first. One way without stops only.
+    #[serde(default)]
+    pub alternates: Vec<PlanOption>,
 }
 
 /// A terminal to call at on the way, and how long to stay; 0 to pass

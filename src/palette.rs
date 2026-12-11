@@ -69,6 +69,8 @@ pub const COASTLINE: [f64; 3] = [0.24, 0.40, 0.56];
 /// --mark, #b0146a) marks the one hovered or highlighted. Their speed vectors and wakes are ink too, and their names
 /// (index.html) ink or, out of service, a lighter grey.
 pub const VESSEL_INK: [f64; 3] = [0.114, 0.153, 0.200];
+/// The roads of drives between terminals: a topographic map's ochre.
+pub const ROAD: [f64; 3] = [0.70, 0.45, 0.20];
 pub const VESSEL_PAPER: [f64; 3] = [0.969, 0.961, 0.933];
 pub const VESSEL_IDLE: [f64; 3] = [0.490, 0.522, 0.565];
 pub const VESSEL_HOVER: [f64; 3] = [0.690, 0.078, 0.416];

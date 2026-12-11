@@ -253,6 +253,8 @@ pub(crate) mod tests {
                 route("seattle-bremerton", vec![4, 7]),
                 route("empty", vec![]),
             ],
+            roads: vec![],
+            drives: vec![],
             attribution: vec![],
         };
         crate::db::replace_network(pool, &network).await.unwrap();

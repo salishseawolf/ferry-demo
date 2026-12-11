@@ -5,6 +5,8 @@
 /// Bits of the overlay layer mask.
 pub const LAYER_CELLS: u32 = 1;
 pub const LAYER_FERRIES: u32 = 2;
+/// The roads of the trip planner's drives.
+pub const LAYER_ROADS: u32 = 4;
 
 /// How the base map is drawn: one function each in styles.wgsl.
 pub const STYLE_CARTOGRAPHIC: u32 = 0;

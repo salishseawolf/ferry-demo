@@ -2,7 +2,9 @@
 # Builds crates/server/data/drives.json, the trip planner's free-flow
 # drive times between terminals (docs/trip-planner.md, phase 2): routes
 # Geofabrik's Washington extract with OSRM's official image, in podman,
-# and asks it for the time between every pair of terminals by road alone.
+# and asks it for the time between every pair of terminals by road alone,
+# and the roads between them, then generalizes those for the map
+# (generalize.py: GENERALIZE_ONLY=1 to redo just that, without OSRM).
 #
 #     tools/drives/build.sh        # REFRESH=1 to download the extract again
 #
@@ -18,6 +20,9 @@ PBF=$DIR/washington-latest.osm.pbf
 PORT=${OSRM_PORT:-5077}
 NAME=ferry-drives-osrm
 
+if [ -n "${GENERALIZE_ONLY:-}" ]; then
+  exec python3 tools/drives/generalize.py
+fi
 mkdir -p "$DIR"
 if [ ! -f "$PBF" ] || [ -n "${REFRESH:-}" ]; then
   echo "Downloading the Washington extract"
@@ -42,3 +47,4 @@ for _ in $(seq 60); do
   sleep 1
 done
 EXTRACT_DATE=$(date -u -r "$PBF" +%F) python3 tools/drives/table.py "http://127.0.0.1:$PORT"
+python3 tools/drives/generalize.py

@@ -462,16 +462,17 @@ pub fn answer(state: &AppState, asked: &Asked, now_ms: i64) -> Result<Plan, Refu
         PlanStay::AtLeast { min } => Stay::AtLeastMin(min),
         PlanStay::BackBy { ms } => Stay::BackByMs(ms),
     });
-    let options = (plan::journeys(&inputs, &query, &stops, back, asked.arrive_by_ms).into_iter())
-        .map(|j| PlanOption {
-            there: j.there.iter().map(|t| t.to_api()).collect(),
-            stop_stays_ms: j.stop_stays_ms,
-            back: j.back.map(|t| t.to_api()),
-            stay_ms: j.stay_ms,
-            miss_chance: j.miss_chance,
-            fare_cents: j.fare_cents,
-        })
-        .collect();
+    let options: Vec<PlanOption> =
+        (plan::journeys(&inputs, &query, &stops, back, asked.arrive_by_ms).into_iter())
+            .map(|j| PlanOption {
+                there: j.there.iter().map(|t| t.to_api()).collect(),
+                stop_stays_ms: j.stop_stays_ms,
+                back: j.back.map(|t| t.to_api()),
+                stay_ms: j.stay_ms,
+                miss_chance: j.miss_chance,
+                fare_cents: j.fare_cents,
+            })
+            .collect();
     Ok(Plan {
         from: asked.from,
         to: asked.to,
@@ -484,8 +485,36 @@ pub fn answer(state: &AppState, asked: &Asked, now_ms: i64) -> Result<Plan, Refu
         party: asked.party.clone(),
         stops: asked.stops.clone(),
         stay: asked.stay,
+        alternates: alternates(&inputs, &query, asked, &options),
         options,
     })
+}
+
+/// Other ways than `options` (`plan::alternates`), for a one-way trip
+/// without stops.
+fn alternates(
+    inputs: &Inputs,
+    query: &Query,
+    asked: &Asked,
+    options: &[PlanOption],
+) -> Vec<PlanOption> {
+    if !asked.stops.is_empty() || asked.stay.is_some() {
+        return Vec::new();
+    }
+    let taken: Vec<Vec<(u32, u32)>> = (options.iter())
+        .flat_map(|o| &o.there)
+        .map(|t| t.legs.iter().map(|l| (l.from, l.to)).collect())
+        .collect();
+    (plan::alternates(inputs, query, &taken, asked.arrive_by_ms).into_iter())
+        .map(|t| PlanOption {
+            miss_chance: t.miss_chance,
+            fare_cents: t.fare_cents,
+            there: vec![t.to_api()],
+            stop_stays_ms: Vec::new(),
+            back: None,
+            stay_ms: None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

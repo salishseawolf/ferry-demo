@@ -469,6 +469,8 @@ pub(crate) mod tests {
                 terminals: vec![4, 7],
                 legs: vec![41],
             }],
+            roads: vec![],
+            drives: vec![],
             attribution: vec![],
         };
         // Replacing twice leaves one copy.

@@ -21,9 +21,9 @@ use super::picking::Picked;
 use super::{
     ANCHOR_CLEAR_M, ANCHOR_DROP, ANCHOR_HALF_HEIGHT, ANCHOR_HALF_WIDTH, ANCHOR_INLAND, ANCHOR_M,
     App, BOAT_NOTE_REACH, BOAT_NOTE_SHARE, DIM_ALPHA, LABEL_MAX_M_PER_PX, LEG_GLOW, NOTE_M,
-    NOTE_MAX_M_PER_PX, NOTE_RAISE, ROUTE_DASH_PX, ROUTE_GLOW, ROUTE_HIGHLIGHT_ALPHA, ROUTE_WIDTH,
-    SYMBOL_GLOW_ALPHA, TERMINAL_LABEL_MAX_M_PER_PX, TERMINAL_SAILINGS_SHOWN, VESSEL_HOVER_LINE_PX,
-    VESSEL_LINE_OF_BEAM,
+    NOTE_MAX_M_PER_PX, NOTE_RAISE, ROAD_HIGHLIGHT_ALPHA, ROAD_HIGHLIGHT_WIDTH, ROUTE_DASH_PX,
+    ROUTE_GLOW, ROUTE_HIGHLIGHT_ALPHA, ROUTE_WIDTH, SYMBOL_GLOW_ALPHA, TERMINAL_LABEL_MAX_M_PER_PX,
+    TERMINAL_SAILINGS_SHOWN, VESSEL_HOVER_LINE_PX, VESSEL_LINE_OF_BEAM,
 };
 
 /// Ferry hulls are drawn at their real length and beam, to scale with the
@@ -220,6 +220,16 @@ impl App {
                 if on { SYMBOL_GLOW_ALPHA } else { 0.0 },
             )
         };
+        // A trip's drives: its roads glowing as its legs do, in ochre.
+        for &r in &lit.roads {
+            let points = &self.roads[r];
+            for (width, alpha) in ROUTE_GLOW {
+                let color = palette::linear_rgba(palette::VESSEL_HOVER, alpha);
+                scene.add_line(points, self.camera.radius, color, width);
+            }
+            let ink = palette::linear_rgba(palette::ROAD, ROAD_HIGHLIGHT_ALPHA);
+            scene.add_line(points, self.camera.radius, ink, ROAD_HIGHLIGHT_WIDTH);
+        }
         for &r in &lit.routes {
             let points = &self.routes[r].points;
             let leg = (lit.leg == Some(r) && lit.routes.len() > 1).then_some(LEG_GLOW);

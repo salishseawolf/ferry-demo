@@ -205,6 +205,8 @@ pub(super) async fn run() -> Result<(), String> {
         },
         airport_icon: element("airport")?,
         routes: Vec::new(),
+        roads: Vec::new(),
+        drive_roads: HashMap::new(),
         legs: Vec::new(),
         focus_points: Vec::new(),
         pointed: None,

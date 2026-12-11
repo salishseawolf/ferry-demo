@@ -1402,7 +1402,10 @@ mod dom {
 
     use ferry_model::api::SEATAC_NAME;
 
-    use crate::trip::{MAX_PASSENGERS, MAX_STOPS, PlanView, Return, STOP_STAYS, Step, StepKind};
+    use crate::trip::{
+        MAX_PASSENGERS, MAX_STOPS, OptionView, PlanView, Return, SHOWN_OPTIONS, STOP_STAYS, Step,
+        StepKind,
+    };
 
     use super::{
         DayChoice, Entry, Info, OutcomeKind, Page, PageBody, Timetable, TimetableRow, Urgency, When,
@@ -2316,16 +2319,19 @@ mod dom {
         if !plan.status.is_empty() {
             add(document, parent, "p", "plan-status", &plan.status);
         }
-        let list = add(document, parent, "ol", "plan-options", "");
-        for (i, option) in plan.options.iter().enumerate() {
+        // Way `i` (of the options, then the other ways) as a card.
+        let card = |list: &Element, i: usize, option: &OptionView| {
             let class = if i == plan.chosen {
                 "plan-option chosen"
             } else {
                 "plan-option"
             };
-            let item = add(document, &list, "li", class, "");
+            let item = add(document, list, "li", class, "");
             let _ = item.set_attribute("data-plan-option", &i.to_string());
             let _ = item.set_attribute("tabindex", "0");
+            if let Some(via) = &option.via {
+                add(document, &item, "div", "via", via);
+            }
             let head = add(document, &item, "div", "head", "");
             add(document, &head, "span", "when", &option.heading);
             add(document, &head, "span", "summary", &option.summary);
@@ -2338,6 +2344,33 @@ mod dom {
                 add(document, &item, "div", "stay", stay);
             }
             add_steps(document, &item, &option.back);
+        };
+        // The first few, the rest folded under "Show more" (open while
+        // one of them is chosen).
+        let list = add(document, parent, "ol", "plan-options", "");
+        let (first, rest) = plan.options.split_at(plan.options.len().min(SHOWN_OPTIONS));
+        for (i, option) in first.iter().enumerate() {
+            card(&list, i, option);
+        }
+        if !rest.is_empty() {
+            let more = add(document, parent, "details", "plan-more", "");
+            if (SHOWN_OPTIONS..plan.options.len()).contains(&plan.chosen) {
+                let _ = more.set_attribute("open", "");
+            }
+            let n = rest.len();
+            add(document, &more, "summary", "", &format!("Show {n} more"));
+            let list = add(document, &more, "ol", "plan-options", "");
+            for (i, option) in rest.iter().enumerate() {
+                card(&list, SHOWN_OPTIONS + i, option);
+            }
+        }
+        // Other ways, by other ferries.
+        if !plan.alternates.is_empty() {
+            add(document, parent, "h3", "plan-other", "Other ways");
+            let list = add(document, parent, "ol", "plan-options plan-alternates", "");
+            for (i, option) in plan.alternates.iter().enumerate() {
+                card(&list, plan.options.len() + i, option);
+            }
         }
     }
 

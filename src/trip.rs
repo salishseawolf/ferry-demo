@@ -33,6 +33,8 @@ pub const STOP_STAYS: [(u32, &str); 11] = [
     (720, "12 h"),
     (1440, "24 h"),
 ];
+/// The ways to go shown before "Show more".
+pub const SHOWN_OPTIONS: usize = 2;
 /// A chance of a miss this small reads as connections that hold.
 const SMALL_CHANCE: f64 = 0.02;
 
@@ -473,6 +475,9 @@ pub struct PlanView {
     /// Still finding, nothing found, or why not.
     pub status: String,
     pub options: Vec<OptionView>,
+    /// Other ways, by other ferries (each with `via`).
+    pub alternates: Vec<OptionView>,
+    /// The way chosen: of `options`, then of `alternates` after them.
     pub chosen: usize,
 }
 
@@ -490,6 +495,8 @@ pub struct Known {
 /// One way to go, as listed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptionView {
+    /// "By Bainbridge Island": for another way, the terminals it goes by.
+    pub via: Option<String>,
     /// "8:15 AM → 9:50 AM", with the day where it's not the one asked
     /// for ("Dec 10, 3:50 PM → 4:20 PM").
     pub heading: String,
@@ -555,6 +562,7 @@ pub fn view(
         planned: plan.is_some(),
         status: String::new(),
         options: Vec::new(),
+        alternates: Vec::new(),
         chosen,
     };
     if !view.can_plan {
@@ -582,7 +590,14 @@ pub fn view(
             view.options = (plan.options.iter())
                 .map(|o| option(o, &(words.name)(plan.to), &asked_day, words))
                 .collect();
-            view.chosen = chosen.min(view.options.len().saturating_sub(1));
+            view.alternates = (plan.alternates.iter())
+                .map(|o| OptionView {
+                    via: via(o, plan, words),
+                    ..option(o, &(words.name)(plan.to), &asked_day, words)
+                })
+                .collect();
+            let ways = view.options.len() + view.alternates.len();
+            view.chosen = chosen.min(ways.saturating_sub(1));
             if view.options.is_empty() {
                 view.status = match (&form.back, &form.arrive_by) {
                     (Return::OneWay, None) => "No way by car from the time asked on this day.",
@@ -622,16 +637,58 @@ pub fn named(typed: &str, terminals: &[(u32, String)]) -> Option<u32> {
         .map(|&(id, _)| id)
 }
 
+/// "By Bainbridge Island", "By Southworth and Fauntleroy": the terminals
+/// a way goes by, but its ends.
+fn via(o: &PlanOption, plan: &Plan, words: &Words) -> Option<String> {
+    let mut by: Vec<u32> = Vec::new();
+    for leg in o.there.iter().flat_map(|t| &t.legs) {
+        for t in [leg.from, leg.to] {
+            if t != plan.from && t != plan.to && !by.contains(&t) {
+                by.push(t);
+            }
+        }
+    }
+    let names: Vec<String> = by.into_iter().map(|t| (words.name)(t)).collect();
+    let (last, rest) = names.split_last()?;
+    Some(match rest {
+        [] => format!("By {last}"),
+        _ => format!("By {} and {last}", rest.join(", ")),
+    })
+}
+
+/// Way `i` of a plan: of its options, then of its other ways.
+fn option_at(plan: &Plan, i: usize) -> Option<&PlanOption> {
+    (plan.options.iter().chain(&plan.alternates))
+        .nth(i)
+        .or(plan.options.first())
+}
+
 /// The terminal pairs to light on the map for option `chosen`: each
 /// leg's, there and back.
 pub fn lit_pairs(plan: &Plan, chosen: usize) -> Vec<(u32, u32)> {
-    let Some(option) = plan.options.get(chosen).or(plan.options.first()) else {
+    let Some(option) = option_at(plan, chosen) else {
         return vec![(plan.from, plan.to)];
     };
     let trips = option.there.iter().chain(&option.back);
     trips
         .flat_map(|t| &t.legs)
         .map(|l| (l.from, l.to))
+        .collect()
+}
+
+/// The drives to light on the map for option `chosen`, each by its ends:
+/// between boats, and to or from the airport.
+pub fn lit_drives(plan: &Plan, chosen: usize) -> Vec<(u32, u32)> {
+    let Some(option) = option_at(plan, chosen) else {
+        return Vec::new();
+    };
+    let trips = option.there.iter().chain(&option.back);
+    trips
+        .flat_map(|t| {
+            let between = t.connections.iter().filter_map(|c| c.drive.as_ref());
+            t.start_drive.iter().chain(between).chain(&t.end_drive)
+        })
+        .map(|d| (d.from, d.to))
         .collect()
 }
 
@@ -721,6 +778,7 @@ fn option(o: &PlanOption, to: &str, asked_day: &str, words: &Words) -> OptionVie
     let starts_ms =
         (first.start_drive.as_ref()).map_or(first.departs_ms, |d| first.arrive_by_ms - d.ms);
     OptionView {
+        via: None,
         heading: format!(
             "{} → {}",
             when(starts_ms, asked_day),
@@ -1070,6 +1128,7 @@ mod tests {
             stops: vec![],
             stay: None,
             options,
+            alternates: vec![],
         }
     }
 
@@ -1338,6 +1397,7 @@ mod tests {
         let view = view(&chosen(), known(), 0, Some(Loaded::Here(&plan)), &WORDS);
         let o = &view.options[0];
         assert!(o.summary.contains("2 drives"), "{}", o.summary);
+        assert_eq!(lit_drives(&plan, 0), [(20, SEATAC), (SEATAC, 9)]);
         let text = |steps: &[Step]| steps.iter().map(|s| s.text.clone()).collect::<Vec<_>>();
         assert_eq!(
             text(&o.out).last().unwrap(),
@@ -1393,6 +1453,34 @@ mod tests {
         assert_eq!(escaped.after.as_deref(), Some("09:30"));
         assert_eq!(escaped.adults, 0);
         assert_eq!(shared("#at=47.6,-122.4,20000"), None);
+    }
+
+    #[test]
+    fn offers_other_ways() {
+        // The two boats, and another way: Kingston's boat to Edmonds.
+        let mut plan = plan();
+        let mut other = two_boats();
+        other.legs = vec![leg(12, 8, 8 * 60, 8 * 60 + 30)];
+        other.connections.clear();
+        plan.alternates = vec![PlanOption {
+            miss_chance: None,
+            fare_cents: Some(1000),
+            there: vec![other],
+            stop_stays_ms: vec![],
+            back: None,
+            stay_ms: None,
+        }];
+        let view = view(&chosen(), known(), 1, Some(Loaded::Here(&plan)), &WORDS);
+        assert_eq!(view.options.len(), 1);
+        assert_eq!(view.options[0].via, None);
+        assert_eq!(
+            view.alternates[0].via.as_deref(),
+            Some("By Kingston and Edmonds")
+        );
+        // Way 1 is the other way: chosen, and lit.
+        assert_eq!(view.chosen, 1);
+        assert_eq!(lit_pairs(&plan, 1), [(12, 8)]);
+        assert_eq!(lit_pairs(&plan, 0), [(9, 22), (22, 20)]);
     }
 
     #[test]

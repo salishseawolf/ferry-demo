@@ -7,7 +7,7 @@ use h3o::Resolution;
 
 use crate::palette::{self, Stop};
 use crate::terminals::NEARLY_FULL_CARS;
-use crate::view::{LAYER_CELLS, LAYER_FERRIES, STYLE_HYPSOMETRIC};
+use crate::view::{LAYER_CELLS, LAYER_FERRIES, LAYER_ROADS, STYLE_HYPSOMETRIC};
 
 /// `fleet_status` says how current the ferry positions are.
 pub fn html(
@@ -70,6 +70,17 @@ pub fn html(
              hover a boat or terminal for details. Positions from Washington \
              State Ferries, carried forward between reports.</p>",
             escape(fleet_status)
+        );
+    }
+    if layers & LAYER_ROADS != 0 {
+        let road = palette::css(palette::ROAD);
+        out += "<h2>Drive connections</h2>";
+        out += &symbol(
+            &format!(
+                "<path d=\"M2 7H24\" stroke=\"{road}\" stroke-opacity=\"0.5\" \
+                 stroke-width=\"1\"/>"
+            ),
+            "Roads the trip planner drives between terminals (OpenStreetMap)",
         );
     }
     let meters = |v: f64| format!("{} m", signed(v));
@@ -298,6 +309,9 @@ mod tests {
         assert!(ferries.contains("Nearly full: 10 cars or fewer"));
         assert!(ferries.contains("Notice from WSF"));
         assert!(ferries.contains("SeaTac Airport"));
+        assert!(!ferries.contains("Drive connections"));
+        let roads = html(STYLE_CARTOGRAPHIC, LAYER_ROADS, Resolution::Four, 1.0, "");
+        assert!(roads.contains("<h2>Drive connections</h2>"));
         assert!(ferries.contains("Unavailable: &lt;HTTP 502&gt;"));
     }
 

@@ -94,6 +94,27 @@ Fauntleroy at 19 minutes to Bainbridge Island to Point Defiance at 88.
   recorder sees ferries, not roads, so dev data can't check them. Not
   modeled: which way traffic flows, which road, a drive running into a
   busy time, and the day's actual traffic.
+- **Roads on the map** (2026-12-10): the same build asks OSRM for each
+  pair's route (one way, from the lower id), merges the stretches pairs
+  share by OpenStreetMap node, and keeps them exact (20 m) in
+  `data/osrm/drive-roads-exact.json`, out of git. Then, for looks over
+  accuracy, `tools/drives/generalize.py` (rerun alone with
+  `GENERALIZE_ONLY=1 mise run drives:build`) merges roads within 2.5 km
+  of each other: each road walked in 400 m steps snapped to shared
+  anchors (main roads first, terminals and SeaTac pinned), anchors moved
+  to the middle of what they caught, the lines simplified to 250 m and
+  smoothed (Chaikin, 3 rounds). A point where roads meet always snaps to
+  the same anchor, so drives stay joined, and each drive is trimmed of
+  dead ends but its own two (overshoots by one-way streets near a
+  terminal); the build fails unless every drive is one unbroken line
+  between its ends. It writes `crates/server/data/drive-roads.json` (42
+  lines, 732 points), with the lines each pair takes. The
+  server serves them in `/network` (`roads`, `drives`); the map draws them
+  faintly in ochre (0.75 px at 35%, chosen 2026-12-10 from four mockups
+  so the ferries lead) under the ferry routes, on both maps, as the "Drive
+  connections" layer (on by default, in the map settings), and lights a
+  chosen way's drives with its legs. All 33 pairs for now; the user will
+  pick out ones to drop.
 - **Search:** at a change, the car either stays at the terminal it landed
   at, as before, or drives to another terminal in the table. A sailing
   there is caught when landing, plus the padded drive, is no later than
@@ -293,6 +314,16 @@ switch with fields, and stops on the way:
   is still loading schedules for says so and is asked for again every 3
   seconds; another refusal shows the server's reason ("WSF hasn't
   published schedules for … yet").
+- **Ways to go:** the first two as cards, the rest under "Show N more"
+  (open while one of them is chosen). Then **Other ways** (2026-12-10),
+  from `/plan`'s `alternates`: for one-way trips without stops, up to 3
+  ways by other ferries than the cards', which unlike them may also drive
+  from the start terminal to another or from the last landing to the end
+  (Bremerton to Seattle: by Bainbridge, or by Southworth and Fauntleroy).
+  Each is the first to arrive by its ferries (with an arrive-by, the last
+  to leave), within 90 minutes of the best way of all, headed "By
+  Bainbridge Island". Choosing one lights it on the map, and a shared
+  link keeps it (its index follows the cards').
 - **Ways to go** as cards: times (with the day where it's not the one
   asked), ferries, time between boats, fare for the party, the chance of a
   missed connection in words (marked where it matters), then "Be at X by",

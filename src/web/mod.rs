@@ -49,7 +49,7 @@ use crate::terminals::{Terminals, bulletins_from, sailings_from};
 use crate::terrain::MapView;
 use crate::tiles::TerrainLoader;
 use crate::trip::{self, TripForm};
-use crate::view::{LAYER_CELLS, LAYER_FERRIES, STYLE_CARTOGRAPHIC, STYLE_HYPSOMETRIC};
+use crate::view::{LAYER_CELLS, LAYER_FERRIES, LAYER_ROADS, STYLE_CARTOGRAPHIC, STYLE_HYPSOMETRIC};
 use ferry_model::api::{
     AdviceCheck, LiveNotices, LiveSailings, LiveVessels, Network, Plan, RouteSailings,
     RouteSchedule, SEATAC, SEATAC_NAME, Vessels,
@@ -75,8 +75,9 @@ use sheet::SheetDrag;
 const OLDER_PAGE: u32 = 40;
 const LINE_WIDTH_CSS_PX: f64 = 2.0;
 /// Layer tray checkboxes and the layer bit each controls.
-const LAYER_TOGGLES: [(&str, u32); 2] = [
+const LAYER_TOGGLES: [(&str, u32); 3] = [
     ("layer-ferries", LAYER_FERRIES),
+    ("layer-roads", LAYER_ROADS),
     ("layer-cells", LAYER_CELLS),
 ];
 /// The map style choices, by their radio buttons' `value` in index.html.
@@ -150,8 +151,6 @@ const FIT_SHARE: f64 = 0.9;
 const FIT_ITERATIONS: usize = 12;
 /// How soon to ask again for a plan the server's still loading for.
 const NOT_READY_RETRY_MS: f64 = 3_000.0;
-/// Credit for the trip planner's drive times between terminals.
-const DRIVES_CREDIT: &str = "Drive times © OpenStreetMap contributors (ODbL)";
 /// Ferry routes: faint dashed ink, `ROUTE_DASH_PX` CSS px per dash and gap.
 const ROUTE_ALPHA: f32 = 0.45;
 const ROUTE_WIDTH: f32 = 0.75;
@@ -165,6 +164,12 @@ const ROUTE_GLOW: [(f32, f32); 2] = [(5.0, 0.18), (2.5, 0.35)];
 /// On a route of several legs, the leg under the cursor glows brighter.
 const LEG_GLOW: (f32, f32) = (3.5, 0.3);
 const ROUTE_HIGHLIGHT_ALPHA: f32 = 0.85;
+/// The roads of drives between terminals: faint and fine, under the
+/// routes, so the ferries lead; and stronger as lit for a trip's drives.
+const ROAD_ALPHA: f32 = 0.35;
+const ROAD_WIDTH: f32 = 0.75;
+const ROAD_HIGHLIGHT_ALPHA: f32 = 1.0;
+const ROAD_HIGHLIGHT_WIDTH: f32 = 1.25;
 const SYMBOL_GLOW_ALPHA: f32 = 0.7;
 const DIM_ALPHA: f32 = 0.8;
 /// The sun, fixed over the slice: from the northwest, 45° up, the usual
@@ -313,6 +318,10 @@ struct App {
     /// alongside), which group the legs.
     routes: Vec<RouteLine>,
     legs: Vec<Leg>,
+    /// The roads of the planner's drives (unit vectors), and those each
+    /// pair of ends (lower id first) takes, by index.
+    roads: Vec<Vec<DVec3>>,
+    drive_roads: HashMap<(u32, u32), Vec<usize>>,
     /// Points around everything highlighted (unit vectors), which a click
     /// flies to; empty when nothing is. And the flight under way, if any.
     focus_points: Vec<DVec3>,
@@ -513,6 +522,25 @@ impl App {
             })
             .collect();
         self.set_overlay(LAYER_FERRIES, scene.segments);
+        let mut roads = Scene::default();
+        let ink = palette::linear_rgba(palette::ROAD, ROAD_ALPHA);
+        self.roads = (network.roads.iter())
+            .map(|road| {
+                let points: Vec<DVec3> = (road.points.iter())
+                    .map(|&[lon, lat]| LonLat::new(lon, lat).to_unit())
+                    .collect();
+                roads.add_line(&points, EARTH_RADIUS_M, ink, ROAD_WIDTH);
+                points
+            })
+            .collect();
+        self.set_overlay(LAYER_ROADS, roads.segments);
+        self.drive_roads = (network.drives.iter())
+            .map(|d| {
+                let [a, b] = d.ends;
+                let roads = d.roads.iter().map(|&r| r as usize).collect();
+                ((a.min(b), a.max(b)), roads)
+            })
+            .collect();
         self.legs = network
             .legs
             .iter()
@@ -541,12 +569,8 @@ impl App {
             })
             .collect();
         self.docs.route_ids = network.routes.iter().map(|r| r.id.clone()).collect();
-        // The trip planner's drive times are routed over OpenStreetMap
-        // too (crates/server/data/drives.json).
-        let credits = (network.attribution.iter().map(String::as_str))
-            .chain([DRIVES_CREDIT])
-            .collect::<Vec<_>>()
-            .join(" · ");
+        // The ferry routes' credit, and the planner's drives'.
+        let credits = network.attribution.join(" · ");
         self.credits.set_inner_html(&format!(
             "{} · {}",
             self.credits_base,

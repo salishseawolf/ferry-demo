@@ -126,6 +126,20 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
     // Planning a trip: the route button, where from and to, nothing until
     // Plan is pressed, ways to go for tomorrow, one chosen, a stop with a stay on the way, and a round
     // trip; then back to searching.
+    // The roads of drives between terminals: on, and toggled off and on
+    // again in the map settings.
+    if (canvas2d) {
+      const roads = await page.evaluate(async () => {
+        const box = document.getElementById("layer-roads");
+        const on = box?.checked;
+        box.click();
+        await new Promise((r) => setTimeout(r, 300));
+        const off = !box.checked;
+        box.click();
+        return on && off && box.checked;
+      });
+      check(`${size}: the drive connections layer toggles`, roads);
+    }
     await page.click("#mode-plan");
     await wait(500);
     const planning = await page.evaluate(() => ({
@@ -155,7 +169,8 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
     };
     const press = (action) => page.evaluate((action) =>
       document.querySelector(`#finder-list .hit.selected [data-plan-action="${action}"]`)?.click(), action);
-    const options = () => page.evaluate(() => [...document.querySelectorAll("#finder-list .hit.selected .plan-option")].map((o) => ({
+    // The ways to go, but the other ways (by other ferries).
+    const options = () => page.evaluate(() => [...document.querySelectorAll("#finder-list .hit.selected .plan-options:not(.plan-alternates) > .plan-option")].map((o) => ({
       chosen: o.classList.contains("chosen"),
       ferries: o.querySelectorAll(".steps .ferry").length,
       stops: o.querySelectorAll(".steps .stop").length,
@@ -180,6 +195,11 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
     await press("plan");
     await wait(2500);
     let ways = await options();
+    const folded = await page.evaluate(() => ({
+      shown: document.querySelector("#finder-list .hit.selected .plan-options")?.children.length,
+      more: document.querySelector("#finder-list .hit.selected .plan-more summary")?.textContent,
+    }));
+    check(`${size}: two ways shown, more folded`, folded.shown === Math.min(ways.length, 2) && (ways.length <= 2 || /^Show \d+ more$/.test(folded.more ?? "")), JSON.stringify(folded));
     check(`${size}: ways to go tomorrow`, ways.length > 0 && ways[0].chosen && ways[0].ferries > 0, `${tomorrow}: ${ways.map((w) => w.when).join(", ")}`);
     if (ways.length > 1) {
       await page.evaluate(() => document.querySelectorAll("#finder-list .hit.selected .plan-option")[1].click());
@@ -249,6 +269,8 @@ const { checkTouch, checkSheet, checkGlide } = require("./touch");
     await press("plan");
     await wait(2500);
     ways = await options();
+    const others = await page.evaluate(() => [...document.querySelectorAll("#finder-list .hit.selected .plan-alternates .via")].map((v) => v.textContent));
+    check(`${size}: other ways`, others.some((v) => /Southworth/.test(v)), others.join(" | "));
     check(`${size}: a drive between boats`, ways.length > 0 && ways.every((w) => w.drives === 1), `${ways.length} ways, ${ways.map((w) => w.when).join(", ")}`);
     // Vashon Island to SeaTac: Fauntleroy's boat, then the drive; and a
     // drop-off there, straight back.

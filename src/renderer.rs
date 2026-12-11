@@ -7,7 +7,7 @@ use crate::mesh::{CellVertex, Vertex, cap_mesh, cylinder, patch};
 use crate::palette;
 use crate::scene::{Column, Marker, Scene, Segment};
 use crate::terrain::{BORDER_PX, TILE_PX, TileKey};
-use crate::view::{LAYER_CELLS, LAYER_FERRIES};
+use crate::view::{LAYER_CELLS, LAYER_FERRIES, LAYER_ROADS};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Uncaptured WebGPU errors logged before going quiet.
@@ -35,9 +35,9 @@ const SLOPES_PX: u32 = TILE_PX + 2;
 /// its own facets' sag, so the terrain always draws over it.
 const BACKDROP_SCALE: f64 = 0.9999;
 
-/// Line overlays, each drawn when its layer bit is set: the hex grid, and
-/// the ferry routes.
-pub const OVERLAYS: [u32; 2] = [LAYER_CELLS, LAYER_FERRIES];
+/// Line overlays, each drawn when its layer bit is set, in this order: the
+/// hex grid, the roads of drives between terminals, and the ferry routes.
+pub const OVERLAYS: [u32; 3] = [LAYER_CELLS, LAYER_ROADS, LAYER_FERRIES];
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

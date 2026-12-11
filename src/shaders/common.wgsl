@@ -18,6 +18,7 @@ struct Globals {
 // Must match the constants in view.rs.
 const LAYER_CELLS: u32 = 1u;
 const LAYER_FERRIES: u32 = 2u;
+const LAYER_ROADS: u32 = 4u;
 const STYLE_CARTOGRAPHIC: u32 = 0u;
 const STYLE_HYPSOMETRIC: u32 = 1u;
 

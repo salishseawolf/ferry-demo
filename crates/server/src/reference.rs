@@ -14,6 +14,7 @@ use ferry_model::terminal::Terminal;
 use sqlx::PgPool;
 
 use crate::db;
+use crate::drives;
 use crate::http::{AppState, Doc};
 use crate::wsf::Wsf;
 
@@ -58,7 +59,9 @@ pub fn network(file: &RouteFile, terminals: &[Terminal], facing: &HashMap<u32, f
                 legs: g.legs.iter().map(|&i| file.routes[i].way).collect(),
             })
             .collect(),
-        attribution: vec![file.attribution.clone()],
+        roads: drives::roads().0.clone(),
+        drives: drives::roads().1.clone(),
+        attribution: vec![file.attribution.clone(), drives::CREDIT.to_string()],
     }
 }
 
@@ -232,6 +235,7 @@ mod tests {
         assert_eq!(ids, ["fauntleroy-vashon-southworth", "seattle-bremerton"]);
         assert_eq!(n.routes[0].legs, [11, 12]);
         assert_eq!(n.routes[0].terminals, [9, 20, 22]);
-        assert_eq!(n.attribution.len(), 1);
+        assert_eq!(n.attribution.len(), 2);
+        assert!(!n.roads.is_empty() && !n.drives.is_empty());
     }
 }

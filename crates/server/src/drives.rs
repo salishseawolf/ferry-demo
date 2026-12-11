@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use ferry_model::api::{NetworkDrive, NetworkRoad};
 use serde::Deserialize;
 
 use crate::calendar::{busy, holiday, pacific_day, pacific_minute};
@@ -67,6 +68,36 @@ impl Drives {
             .map(|&(to, min)| (to, padded(min, start_ms)))
             .collect()
     }
+}
+
+/// The credit the drive data's license (ODbL) asks for, with the map.
+pub const CREDIT: &str = "Drive routes and times © OpenStreetMap contributors (ODbL)";
+
+#[derive(Deserialize)]
+struct RoadsFile {
+    roads: Vec<Vec<[f64; 2]>>,
+    /// Ends (lower id first), and the roads between them.
+    pairs: Vec<(u32, u32, Vec<u32>)>,
+}
+
+/// The roads the drives take, for the map (`data/drive-roads.json`, from
+/// `tools/drives/build.sh`): each stretch once, and each pair's.
+pub fn roads() -> &'static (Vec<NetworkRoad>, Vec<NetworkDrive>) {
+    static ROADS: LazyLock<(Vec<NetworkRoad>, Vec<NetworkDrive>)> = LazyLock::new(|| {
+        let file: RoadsFile = serde_json::from_str(include_str!("../data/drive-roads.json"))
+            .expect("data/drive-roads.json");
+        let roads = (file.roads.into_iter())
+            .map(|points| NetworkRoad { points })
+            .collect();
+        let drives = (file.pairs.into_iter())
+            .map(|(a, b, roads)| NetworkDrive {
+                ends: [a, b],
+                roads,
+            })
+            .collect();
+        (roads, drives)
+    });
+    &ROADS
 }
 
 /// A drive of `free_min` free-flow minutes starting at `start_ms`, padded
@@ -140,5 +171,12 @@ mod tests {
         assert_eq!(from[0].0, 20);
         assert!(drives.from(9, 0).is_empty());
         assert!(!Drives::built_in().from.is_empty());
+        // Every pair's roads, each one there.
+        let (roads, drives) = roads();
+        assert!(!drives.is_empty());
+        for drive in drives {
+            assert!(!drive.roads.is_empty(), "{:?}", drive.ends);
+            assert!(drive.roads.iter().all(|&r| (r as usize) < roads.len()));
+        }
     }
 }

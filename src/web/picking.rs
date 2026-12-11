@@ -122,6 +122,15 @@ impl App {
                 }
             }
         }
+        for (a, b) in crate::trip::lit_drives(plan, self.trip_chosen) {
+            lit.terminals.extend([a, b]);
+            let roads = self.drive_roads.get(&(a.min(b), a.max(b)));
+            for &r in roads.into_iter().flatten() {
+                if !lit.roads.contains(&r) {
+                    lit.roads.push(r);
+                }
+            }
+        }
         lit
     }
 
@@ -160,6 +169,7 @@ impl App {
                 })
                 .collect(),
             terminals: service.terminals.clone(),
+            roads: Vec::new(),
             dim: true,
         }
     }
@@ -212,6 +222,9 @@ impl App {
         for &r in &lit.routes {
             points.extend_from_slice(&self.routes[r].points);
         }
+        for &r in &lit.roads {
+            points.extend_from_slice(&self.roads[r]);
+        }
         points
     }
 
@@ -260,6 +273,8 @@ pub(super) struct Highlight {
     /// Fade what isn't highlighted (for a route).
     pub(super) dim: bool,
     pub(super) routes: Vec<usize>,
+    /// Roads of drives (by index into `App::roads`), for a trip's.
+    pub(super) roads: Vec<usize>,
     /// The leg under the cursor, and the route it's part of (by index
     /// into `App::service_routes`).
     pub(super) leg: Option<usize>,
