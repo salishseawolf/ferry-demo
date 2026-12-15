@@ -80,6 +80,10 @@ mv "$f.part" "$f"
 ls -lh "$f"
 '''
 
+[tasks."dev:pg-upgrade"]
+description = "Move the dev database to the major Postgres compose.yaml now pins: dump, restore, compare row counts (see tools/dev/pg_upgrade.sh)"
+run = "tools/dev/pg_upgrade.sh"
+
 [tasks."dev:offline"]
 description = "Run the app with no network or WSDOT key, against a fake WSF (DUMP=dumps/… to start from a dump; see tools/dev/offline/run.sh)"
 depends = ["tiles:routes"]

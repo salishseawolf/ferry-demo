@@ -67,7 +67,7 @@ jobs:
     services:
       postgres:
         # As compose.yaml: Debian-based, pinned.
-        image: docker.io/library/postgres:18@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4
+        image: docker.io/library/postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
         env:
           POSTGRES_USER: ferry
           POSTGRES_PASSWORD: ferry
@@ -258,7 +258,7 @@ jobs:
       packages: read
     services:
       postgres:
-        image: docker.io/library/postgres:18@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4
+        image: docker.io/library/postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
         env:
           POSTGRES_USER: ferry
           POSTGRES_PASSWORD: ferry
