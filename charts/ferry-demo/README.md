@@ -83,3 +83,23 @@ kubectl exec -n ferry-demo ferry-demo-db-1 -c postgres -- pg_dump -d ferry -Fc -
 ```
 
 To restore one, stop the server first (`server.replicas: 0`), then `pg_restore --clean --if-exists -d ferry --no-owner --role=ferry` the same way as on the first deploy.
+
+## Upgrading Postgres
+
+A new major version in `postgres.imageName` (CloudNativePG 1.26 or later, and an image on the same Debian release as the old one) upgrades the database in place: the operator stops it, runs `pg_upgrade` in a job, and starts it on the new version, minutes during which nothing is recorded. Once it has worked, there's no way back but a restore, so:
+
+1. Move the dev environment to the same major first (`compose.yaml`, then `mise run dev:pg-upgrade`): a dump restores into the same major or a newer one, never an older one.
+2. Take a dump to this machine, as above, and check it's there and not tiny.
+3. Set `server.replicas: 0`. Then set the new `postgres.imageName`, and if `postgres.plugins` archives WAL (barman-cloud, say), a new `serverName` for it in the same change: `pg_upgrade` starts a new system at timeline 1, whose WAL would land on top of the old archive's. The old archive stays where it was, outside the plugin's retention, until you remove it.
+4. Watch the upgrade until the database runs again:
+   ```
+   kubectl get cluster -n ferry-demo ferry-demo-db -w
+   ```
+5. Refresh the planner's statistics, which the upgrade may not carry over:
+   ```
+   kubectl exec -n ferry-demo ferry-demo-db-1 -c postgres -- vacuumdb -d ferry --analyze-in-stages
+   ```
+6. With WAL archiving, take a base backup to the new `serverName` straight away: there's no point-in-time recovery on the new version until one exists.
+7. Set `server.replicas: 1`, and check `/readyz` and boats moving on the map.
+
+If the upgrade fails, the old data is untouched: set the old `postgres.imageName` back, and the operator deletes the failed job and starts the database on it. If the database is lost, make a new one on the new version and restore the dump, as on the first deploy.
